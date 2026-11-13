@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<rect x="120" y="120" width="804" height="804" rx="180" fill="#1C1915"/>
+<rect x="100" y="100" width="804" height="804" rx="180" fill="#DB6596" stroke="#1C1915" stroke-width="22"/>
+<g transform="translate(502,512) scale(9.6) translate(-52,-50)">
+<path transform="translate(-8,-8)" d="M30,50 L32,26 L46,38 Q54,35 62,38 L76,26 L78,50 Q80,76 54,78 Q28,76 30,50 Z" fill="#E8A93A" stroke="#1C1915" stroke-width="3" stroke-linejoin="round"/>
+<path transform="translate(3,3)" d="M30,50 L32,26 L46,38 Q54,35 62,38 L76,26 L78,50 Q80,76 54,78 Q28,76 30,50 Z" fill="#1C1915"/>
+<path transform="translate(0,0)" d="M30,50 L32,26 L46,38 Q54,35 62,38 L76,26 L78,50 Q80,76 54,78 Q28,76 30,50 Z" fill="#FFFBF2" stroke="#1C1915" stroke-width="3" stroke-linejoin="round"/>
+<path d="M45,55 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0" fill="#1C1915"/>
+<path d="M63,55 m-3.5,0 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0" fill="#1C1915"/>
+<path d="M51,62 L57,62 L54,66 Z" fill="#1C1915"/>
+<path d="M40,64 L29,61 M40,68 L29,70 M68,64 L79,61 M68,68 L79,70" stroke="#1C1915" stroke-width="2" stroke-linecap="round" fill="none"/>
+</g>
+</svg>
