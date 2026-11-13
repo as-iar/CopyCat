@@ -18,6 +18,11 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     @Published var pairMsg = ""
     @Published var macRinging = false // Find Device: this Mac is ringing
     @Published var phoneRinging = false
+    @Published var tapMsg = "" // last tap-to-send verdict, for the panel
+    @Published var sending: String? // Mac → phone file in flight
+
+    private let files = Files()
+    private lazy var notch = Notch(send: { [weak self] in self?.send($0) }, log: { [weak self] in self?.tapMsg = $0 })
 
     let keyHex: String
     private let key: SymmetricKey
@@ -66,18 +71,21 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     private func read(_ c: NWConnection, _ buf: Data) {
         c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, done, err in
             guard let self else { return }
+            let scanFrom = buf.endIndex // only the new bytes can hold a newline: keeps 1 MB file chunks O(n)
             var buf = buf + (data ?? Data())
             if buf.count > 8 << 20 { c.cancel(); return } // nobody gets to fill memory before proving the key
-            while let i = buf.firstIndex(of: 10) {
+            var from = scanFrom
+            while let i = buf[from...].firstIndex(of: 10) {
                 let line = buf[buf.startIndex..<i]
                 buf = buf[(i + 1)...]
+                from = buf.startIndex
                 // Wrong key = not our phone: drop it before it can displace the real connection.
                 guard let msg = open(line) else { c.cancel(); return }
-                if conn !== c { conn?.cancel(); conn = c }
+                if conn !== c { conn?.cancel(); conn = c; notch.active = true }
                 handle(msg)
             }
             if done || err != nil {
-                if conn === c { conn = nil; connected = false }
+                if conn === c { conn = nil; connected = false; notch.active = false }
                 c.cancel()
             } else { read(c, buf) }
         }
@@ -125,6 +133,14 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             center.add(UNNotificationRequest(identifier: k, content: c, trigger: nil))
         case "notif-x":
             if let k = m["k"] as? String { center.removeDeliveredNotifications(withIdentifiers: [k]); shown.remove(k) }
+        case "file": files.receive(m) { [weak self] url, tap in self?.received(url, tap: tap) }
+        case "link":
+            // Tap-to-send from a browser: open the same page here. Web links only.
+            if let s = m["v"] as? String, let u = URL(string: s), ["http", "https"].contains(u.scheme?.lowercased()) {
+                NSWorkspace.shared.open(u)
+                tapMsg = "Tap: opened \(u.host ?? s)"
+            }
+        case "key-on", "key-off", "grab-ack": notch.phone(m)
         case "ring":
             let on = m["v"] as? Bool ?? false
             if m["who"] as? String == "m" { ringHere(on, tell: false) } else { phoneRinging = on }
@@ -161,7 +177,9 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         let action = r.actionIdentifier
         let reply = (r as? UNTextInputNotificationResponse)?.userText
         DispatchQueue.main.async { [self] in
-            if k == "ring" {
+            if k.hasPrefix("file:") {
+                NSWorkspace.shared.open(URL(fileURLWithPath: String(k.dropFirst(5))))
+            } else if k == "ring" {
                 if action != UNNotificationDefaultActionIdentifier { ringHere(false) }
             } else if action == UNNotificationDismissActionIdentifier {
                 send(["t": "dismiss", "k": k])
@@ -203,7 +221,7 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         send(["t": "dial", "n": n])
     }
 
-    private func send(_ m: [String: Any]) {
+    private func send(_ m: [String: Any], then: (() -> Void)? = nil) {
         guard let conn else { return }
         sentTs = max((Date().timeIntervalSince1970 * 1000).rounded(.down), sentTs + 1)
         var m = m
@@ -211,7 +229,45 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         m["ts"] = sentTs
         guard let json = try? JSONSerialization.data(withJSONObject: m),
               let sealed = try? AES.GCM.seal(json, using: key).combined else { return }
-        conn.send(content: Data((sealed.base64EncodedString() + "\n").utf8), completion: .contentProcessed { _ in })
+        conn.send(content: Data((sealed.base64EncodedString() + "\n").utf8), completion: .contentProcessed { err in
+            if err == nil { DispatchQueue.main.async { then?() } }
+        })
+    }
+
+    /// A file from the phone landed in Downloads: say so (click opens it). A tap's screenshot also goes on the clipboard.
+    private func received(_ url: URL, tap: Bool) {
+        if tap, let img = NSImage(contentsOf: url) {
+            pb.clearContents()
+            pb.writeObjects([img])
+            changeCount = pb.changeCount // ours: don't echo it back
+        }
+        if tap { tapMsg = "Tap: got \(url.lastPathComponent)" }
+        let c = UNMutableNotificationContent()
+        c.title = tap ? "Tapped from phone" : "Received from phone"
+        c.body = url.lastPathComponent + (tap ? " · copied" : "")
+        center.add(UNNotificationRequest(identifier: "file:" + url.path, content: c, trigger: nil))
+    }
+
+    /// Mac → phone: 512 KB chunks, each sent once the one before is on the wire, so memory stays flat for big files.
+    func sendFiles(_ urls: [URL]) {
+        guard let url = urls.first, let h = try? FileHandle(forReadingFrom: url) else { sending = nil; return }
+        let id = Int(Date().timeIntervalSince1970 * 1000)
+        sending = url.lastPathComponent
+        func chunk(_ i: Int) {
+            guard connected, let d = try? h.read(upToCount: 512 << 10) ?? Data() else { try? h.close(); sending = nil; return }
+            let last = d.count < 512 << 10
+            send(["t": "file", "id": id, "n": url.lastPathComponent, "i": i, "last": last, "b": d.base64EncodedString()]) { [self] in
+                if last { try? h.close(); sendFiles(Array(urls.dropFirst())) } else { chunk(i + 1) }
+            }
+        }
+        chunk(0)
+    }
+
+    func pickFiles() {
+        let p = NSOpenPanel()
+        p.allowsMultipleSelection = true
+        NSApp.activate()
+        if p.runModal() == .OK { sendFiles(p.urls) }
     }
 
     private func pollPasteboard() {
@@ -229,7 +285,7 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     }
 
     private func heartbeat() {
-        if Date().timeIntervalSince(lastSeen) > 75 { conn?.cancel(); conn = nil; connected = false }
+        if Date().timeIntervalSince(lastSeen) > 75 { conn?.cancel(); conn = nil; connected = false; notch.active = false }
         send(["t": "ping"]) // phone answers with its battery
         objectWillChange.send() // refresh "2m ago"
     }
@@ -249,6 +305,9 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
                 _ = run(adb, ["shell", "appops", "set", pkg, "SYSTEM_ALERT_WINDOW", "allow"])
                 _ = run(adb, ["shell", "pm", "grant", pkg, "android.permission.CALL_PHONE"]) // Calls from Mac
                 _ = run(adb, ["shell", "pm", "grant", pkg, "android.permission.ANSWER_PHONE_CALLS"])
+                // Tap to send: lets the app switch its accessibility service on just for a tap, then off again.
+                _ = run(adb, ["shell", "pm", "grant", pkg, "android.permission.WRITE_SECURE_SETTINGS"])
+                _ = run(adb, ["shell", "appops", "set", pkg, "ACCESS_RESTRICTED_SETTINGS", "allow"])
                 _ = run(adb, ["shell", "dumpsys", "deviceidle", "whitelist", "+\(pkg)"]) // keep Samsung from killing it
                 _ = run(adb, ["shell", "am", "force-stop", pkg]) // restart so it picks up the new key
                 // Notification access. Done over adb because Android blocks that toggle for sideloaded apps.
@@ -347,6 +406,15 @@ struct Panel: View {
                     label("Last clip", p)
                     Text("Nothing yet.").font(.system(size: 12, design: .monospaced)).foregroundStyle(p.muted)
                 }
+            }
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading).chunky(p.card, p, radius: 20)
+
+            VStack(alignment: .leading, spacing: 8) {
+                label("Tap to send", p)
+                Text(link.tapMsg.isEmpty ? "Touch the top of the phone's screen to the notch." : link.tapMsg)
+                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(p.text).lineLimit(2)
+                button(link.sending.map { "Sending \($0)…" } ?? "Send file to phone", p.chip, p.text, p) { link.pickFiles() }
+                    .disabled(!link.connected || link.sending != nil)
             }
             .padding(16).frame(maxWidth: .infinity, alignment: .leading).chunky(p.card, p, radius: 20)
 

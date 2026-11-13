@@ -12,6 +12,8 @@
     <!-- Calls from Mac: dial, answer, hang up. Granted over adb by "Pair over USB" too. -->
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <!-- Tap to send: switches its accessibility service on only for a tap. Granted over adb by "Pair over USB". -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <!-- Lets mirrored notifications show the app's name instead of its package id. -->
     <queries>
@@ -50,8 +52,9 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter android:label="Send to Mac">
                 <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
         <receiver android:name=".BootReceiver" android:exported="true">
@@ -80,6 +83,16 @@
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
+        </service>
+        <service
+            android:name=".Tap"
+            android:exported="true"
+            android:label="CopyCat tap to send"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/tap" />
         </service>
     </application>
 </manifest>

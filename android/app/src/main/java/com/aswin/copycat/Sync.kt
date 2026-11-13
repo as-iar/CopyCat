@@ -105,11 +105,28 @@ object Link {
     fun prefs(ctx: Context) = ctx.applicationContext.getSharedPreferences("link", Context.MODE_PRIVATE)
 
     /** Every message carries who sent it ("d") and a strictly rising timestamp, so a recorded one can't be replayed. */
-    fun send(o: JSONObject) {
+    fun send(o: JSONObject) { io.execute { write(o) } }
+
+    private fun write(o: JSONObject) {
+        sentTs = maxOf(System.currentTimeMillis(), sentTs + 1)
+        o.put("d", "p").put("ts", sentTs)
+        runCatching { out?.run { write(crypto!!.seal(o.toString()) + "\n"); flush() } }
+    }
+
+    /** Phone → Mac, in 512 KB chunks written one after another on the send thread, so big files don't fill memory. */
+    fun sendFile(name: String, input: java.io.InputStream, tap: Boolean = false) {
+        val id = System.currentTimeMillis()
         io.execute {
-            sentTs = maxOf(System.currentTimeMillis(), sentTs + 1)
-            o.put("d", "p").put("ts", sentTs)
-            runCatching { out?.run { write(crypto!!.seal(o.toString()) + "\n"); flush() } }
+            input.use { s ->
+                val buf = ByteArray(512 shl 10)
+                var i = 0
+                do {
+                    val n = s.readNBytes(buf, 0, buf.size)
+                    val last = n < buf.size
+                    write(JSONObject().put("t", "file").put("id", id).put("n", name).put("i", i++).put("last", last)
+                        .put("tap", tap).put("b", Base64.getEncoder().encodeToString(buf.copyOf(n))))
+                } while (!last && out != null)
+            }
         }
     }
 
@@ -142,6 +159,9 @@ object Link {
                 last = Clip(text, fromMac = true)
             }
             "ping" -> send(battery(ctx))
+            "grab" -> Tapper.grab(ctx, o.getInt("id"))
+            "key-seen", "key-ok", "key-fail" -> Tapper.mac(ctx, o.getString("t"), o.getInt("id"))
+            "file" -> Inbox.receive(ctx, o)
             "act" -> notifs?.act(o.getString("k"), o.getInt("i"), if (o.has("r")) o.getString("r") else null)
             "dismiss" -> notifs?.cancelNotification(o.getString("k"))
             "ring" -> if (o.getString("who") == "p") ring(ctx, o.getBoolean("v"), tell = false) else macRinging = o.getBoolean("v")
@@ -254,6 +274,7 @@ class SyncService : Service() {
         // Android insists a foreground service has a notification; a channel born muted (NONE) keeps it out of sight.
         nm.createNotificationChannel(NotificationChannel("bg", "Background connection", NotificationManager.IMPORTANCE_NONE))
         nm.createNotificationChannel(NotificationChannel("remind", "Turn on auto-send", NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(NotificationChannel("files", "Files from Mac", NotificationManager.IMPORTANCE_DEFAULT))
         nm.createNotificationChannel(NotificationChannel("ring", "Find my phone", NotificationManager.IMPORTANCE_HIGH).apply { setSound(null, null) })
         startForeground(1, Notification.Builder(this, "bg").setSmallIcon(R.drawable.ic_stat).build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         if (intent?.action == "stop-ring") Link.ring(this, false)
@@ -261,6 +282,7 @@ class SyncService : Service() {
         if (!started) {
             started = true
             Link.init(this)
+            Tapper.off(this) // in case the app died mid-tap with the accessibility service on
             getSystemService(ClipboardManager::class.java).addPrimaryClipChangedListener {} // makes the denial log line happen
             thread(isDaemon = true) { connectLoop() }
             discover()
@@ -326,10 +348,21 @@ fun remind(ctx: Context) {
 class ClipActivity : Activity() {
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent.action == Intent.ACTION_SEND) {
-            intent.getStringExtra(Intent.EXTRA_TEXT)?.let(::send)
-            finish()
+        val streams = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            else -> return
         }
+        when {
+            streams.isNotEmpty() && !Link.connected -> toast("Mac not connected")
+            streams.isNotEmpty() -> {
+                // Opened here, while the share's read grant is ours; the open stream outlives this activity.
+                streams.forEach { u -> contentResolver.openInputStream(u)?.let { Link.sendFile(name(u), it) } }
+                toast(if (streams.size == 1) "Sending to Mac" else "Sending ${streams.size} files to Mac")
+            }
+            else -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let(::send)
+        }
+        finish()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -344,6 +377,9 @@ class ClipActivity : Activity() {
         }
         finish()
     }
+
+    private fun name(u: Uri) = contentResolver.query(u, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: u.lastPathSegment ?: "file"
 
     private fun send(text: String, html: String? = null) {
         toast(if (Link.sendClip(text, html)) "Sent to Mac" else "Mac not connected")
@@ -469,5 +505,33 @@ class Notifs : NotificationListenerService() {
         val opts = ActivityOptions.makeBasic()
             .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED).toBundle()
         runCatching { a.actionIntent.send(this, 0, fill, null, null, null, opts) }
+    }
+}
+
+/** Mac → phone files: chunks go straight into Downloads (MediaStore, no storage permission), then a notification opens it. */
+object Inbox {
+    private val open = HashMap<Long, Pair<Uri, java.io.OutputStream>>()
+
+    fun receive(ctx: Context, o: JSONObject) {
+        val id = o.getLong("id")
+        val cr = ctx.contentResolver
+        if (o.getInt("i") == 0) {
+            val v = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, o.getString("n").substringAfterLast('/'))
+                put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = cr.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return
+            open[id] = uri to (cr.openOutputStream(uri) ?: return)
+        }
+        val (uri, out) = open[id] ?: return
+        out.write(Base64.getDecoder().decode(o.getString("b")))
+        if (!o.getBoolean("last")) return
+        out.close()
+        open.remove(id)
+        cr.update(uri, android.content.ContentValues().apply { put(android.provider.MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, cr.getType(uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        ctx.getSystemService(NotificationManager::class.java).notify(id.toInt(), Notification.Builder(ctx, "files")
+            .setSmallIcon(R.drawable.ic_stat).setContentTitle("From Mac").setContentText(o.getString("n")).setAutoCancel(true)
+            .setContentIntent(PendingIntent.getActivity(ctx, id.toInt(), view, PendingIntent.FLAG_IMMUTABLE)).build())
     }
 }

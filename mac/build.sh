@@ -4,7 +4,7 @@ set -e
 cd "$(dirname "$0")"
 APP=CopyCat.app
 rm -rf $APP && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
-swiftc -O -parse-as-library CopyCat.swift -o $APP/Contents/MacOS/CopyCat
+swiftc -O -parse-as-library CopyCat.swift Notch.swift -o $APP/Contents/MacOS/CopyCat
 cp Info.plist $APP/Contents/
 cp archivo_black.ttf CopyCat.icns $APP/Contents/Resources/
 # macOS refuses notifications to ad-hoc signed apps, so use an Apple Development identity when there is one.

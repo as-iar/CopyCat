@@ -1,0 +1,225 @@
+package com.aswin.copycat
+
+import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.provider.Settings
+
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/**
+ * Tap to send's accessibility service: it takes the screenshot, reads the page address, and draws the white/black
+ * light key over everything. It is switched on only for the second a tap takes (see [Tapper]) and off again after,
+ * so it costs nothing in between and banking apps never see it running.
+ */
+class Tap : AccessibilityService() {
+    override fun onServiceConnected() { instance = this }
+    override fun onUnbind(intent: Intent?): Boolean { instance = null; return false }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    companion object { @Volatile var instance: Tap? = null }
+}
+
+/**
+ * Phone side of the light key (the Mac's Notch.swift has the other half):
+ * grab → (screen on, unlocked, something on the proximity sensor) → switch [Tap] on → screenshot + page address →
+ * white overlay, key-on → key-seen → black, key-off → key-ok → buzz, send. Anything else: nothing is sent.
+ */
+object Tapper {
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var id = -1
+    private var view: View? = null
+    private var white = false
+    private var what: (() -> Unit)? = null // the send, decided before the light goes on
+
+    // Browsers whose address bar we can read: package → view id of the bar.
+    private val bars = mapOf(
+        "com.android.chrome" to "url_bar",
+        "com.sec.android.app.sbrowser" to "location_bar_edit_text",
+        "org.mozilla.firefox" to "mozac_browser_toolbar_url_view",
+        "com.brave.browser" to "url_bar",
+        "com.microsoft.emmx" to "url_bar",
+        "com.kiwibrowser.browser" to "url_bar",
+        "app.vanadium.browser" to "url_bar",
+    )
+
+    fun grab(ctx: Context, round: Int) = thread {
+        val app = ctx.applicationContext
+        gate(app)?.let { return@thread ack(round, it) }
+        if (id != -1) return@thread ack(round, "busy")
+        id = round
+        val svc = enable(app) ?: run { finish(app, round); return@thread ack(round, "no-service") }
+        // What's on screen is read before anything lights up, so the Mac never gets a white frame.
+        val pkg = svc.rootInActiveWindow?.packageName?.toString()
+        val url = pkg?.let { bars[it] }?.let { bar ->
+            svc.rootInActiveWindow?.findAccessibilityNodeInfosByViewId("$pkg:id/$bar")?.firstOrNull()?.text?.toString()
+        }?.trim()?.takeIf { it.isNotEmpty() && ' ' !in it }?.let { if ("://" in it) it else "https://$it" }
+        what = if (url != null) {
+            { Link.send(JSONObject().put("t", "link").put("v", url)) }
+        } else {
+            val png = shot(svc) // null on screens that block screenshots (banking apps, for example)
+            if (png == null) null else {
+                val name = "Screenshot " + SimpleDateFormat("yyyy-MM-dd 'at' HH.mm.ss", Locale.US).format(Date()) + ".png"
+                ({ Link.sendFile(name, ByteArrayInputStream(png), tap = true) })
+            }
+        }
+        if (what == null) { finish(app, round); return@thread ack(round, "nothing-to-send") }
+        main.post { light(svc, round) }
+    }
+
+    /** Before any light: a phone on the notch is on, unlocked, and has the Mac over its proximity sensor. */
+    private fun gate(ctx: Context): String? {
+        if (!ctx.getSystemService(PowerManager::class.java).isInteractive) return "screen-off"
+        if (ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return "locked"
+        return if (near(ctx) == false) "far" else null
+    }
+
+    /** One proximity reading (on-change sensors report the current state on registering). Null: no sensor/answer. */
+    private fun near(ctx: Context): Boolean? {
+        val sm = ctx.getSystemService(SensorManager::class.java)
+        val s = sm.getDefaultSensor(Sensor.TYPE_PROXIMITY) ?: return null
+        var near: Boolean? = null
+        val got = CountDownLatch(1)
+        val l = object : SensorEventListener {
+            override fun onSensorChanged(e: SensorEvent) { near = e.values[0] < s.maximumRange; got.countDown() }
+            override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+        }
+        sm.registerListener(l, s, SensorManager.SENSOR_DELAY_FASTEST)
+        got.await(300, TimeUnit.MILLISECONDS)
+        sm.unregisterListener(l)
+        return near
+    }
+
+    private fun shot(svc: Tap): ByteArray? {
+        var png: ByteArray? = null
+        val done = CountDownLatch(1)
+        svc.takeScreenshot(android.view.Display.DEFAULT_DISPLAY, Executors.newSingleThreadExecutor(), object : AccessibilityService.TakeScreenshotCallback {
+            override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                runCatching {
+                    val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)!!
+                    val bmp = hw.copy(Bitmap.Config.ARGB_8888, false)
+                    r.hardwareBuffer.close()
+                    png = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+                }
+                done.countDown()
+            }
+            override fun onFailure(code: Int) { done.countDown() }
+        })
+        done.await(2, TimeUnit.SECONDS)
+        return png
+    }
+
+    /** Full-screen white over everything (status bar and cutout too: that's the edge on the notch), at full brightness. */
+    private fun light(svc: Tap, round: Int) {
+        if (id != round) return
+        val v = View(svc).apply { setBackgroundColor(Color.WHITE) }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            PixelFormat.OPAQUE,
+        ).apply {
+            screenBrightness = 1f
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        svc.getSystemService(WindowManager::class.java).addView(v, lp)
+        view = v
+        white = true
+        // key-on once the white frame is actually on the display.
+        v.viewTreeObserver.registerFrameCommitCallback { if (id == round) Link.send(JSONObject().put("t", "key-on").put("id", round)) }
+        main.postDelayed({ if (id == round && white) finish(svc, round) }, 1500) // the Mac never saw it
+
+    }
+
+    /** From the Mac: key-seen / key-ok / key-fail for [round]. */
+    fun mac(ctx: Context, t: String, round: Int) = main.post {
+        if (id != round) return@post
+        val v = view ?: return@post
+        when (t) {
+            "key-seen" -> {
+                v.setBackgroundColor(Color.BLACK)
+                white = false
+                v.viewTreeObserver.registerFrameCommitCallback { if (id == round) Link.send(JSONObject().put("t", "key-off").put("id", round)) }
+                main.postDelayed({ if (id == round) finish(ctx, round) }, 1600)
+            }
+            "key-ok" -> {
+                ctx.getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                val send = what
+                finish(ctx, round)
+                send?.let { thread { it() } }
+            }
+            else -> finish(ctx, round)
+        }
+    }
+
+    private fun finish(ctx: Context, round: Int) {
+        if (id != round) return
+        main.post {
+            view?.let { v -> runCatching { Tap.instance?.getSystemService(WindowManager::class.java)?.removeView(v) } }
+            view = null
+            Tap.instance?.disableSelf()
+            off(ctx)
+        }
+        what = null
+        id = -1
+    }
+
+    private fun ack(round: Int, why: String) {
+        Link.send(JSONObject().put("t", "grab-ack").put("id", round).put("ok", false).put("why", why))
+    }
+
+    private fun me(ctx: Context) = ComponentName(ctx, Tap::class.java).flattenToString()
+
+    /** Adds [Tap] to the enabled list (WRITE_SECURE_SETTINGS, granted by Pair over USB) and waits for it to bind. */
+    private fun enable(ctx: Context): Tap? {
+        Tap.instance?.let { return it }
+        val cr = ctx.contentResolver
+        val list = others(ctx)
+        runCatching {
+            Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, (list + me(ctx)).joinToString(":"))
+            Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+        }.onFailure { Link.error = "Tap to send needs a permission, pair again over USB"; return null }
+        repeat(100) { Tap.instance?.let { return it }; Thread.sleep(20) }
+        return null
+    }
+
+    private fun others(ctx: Context) = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        .orEmpty().split(':').filter { it.isNotEmpty() && !it.equals(me(ctx), true) && !it.equals("${ctx.packageName}/.Tap", true) }
+
+    /** Takes [Tap] off the enabled list (also at service start, in case the app died mid-tap). Other services stay. */
+    fun off(ctx: Context) {
+        val now = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+        val rest = others(ctx).joinToString(":")
+        if (now != rest) runCatching { Settings.Secure.putString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, rest) }
+    }
+}
