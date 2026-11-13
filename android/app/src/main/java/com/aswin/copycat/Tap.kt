@@ -89,7 +89,7 @@ object Tapper {
             }
         }
         if (what == null) { finish(app, round); return@thread ack(round, "nothing-to-send") }
-        android.util.Log.i("CopyCatTap", "grab $round: lighting up, sending ${if (url != null) "link" else "screenshot"}")
+        android.util.Log.i("CopyCatTap", "grab $round: lighting up, sending ${url?.let { "link" } ?: doc?.second ?: "screenshot"}")
         main.post { light(svc, round) }
     }
 
