@@ -75,9 +75,7 @@ object Tapper {
         val svc = enable(app) ?: run { finish(app, round); return@thread ack(round, "no-service") }
         // What's on screen is read before anything lights up, so the Mac never gets a white frame.
         val pkg = svc.rootInActiveWindow?.packageName?.toString()
-        val url = pkg?.let { bars[it] }?.let { bar ->
-            svc.rootInActiveWindow?.findAccessibilityNodeInfosByViewId("$pkg:id/$bar")?.firstOrNull()?.text?.toString()
-        }?.trim()?.takeIf { it.isNotEmpty() && ' ' !in it }?.let { if ("://" in it) it else "https://$it" }
+        val url = pkg?.let { bars[it] }?.let { pageUrl(svc, "$pkg:id/$it") }
         what = if (url != null) {
             { Link.send(JSONObject().put("t", "link").put("v", url)) }
         } else {
@@ -90,6 +88,25 @@ object Tapper {
         if (what == null) { finish(app, round); return@thread ack(round, "nothing-to-send") }
         android.util.Log.i("CopyCatTap", "grab $round: lighting up, sending ${if (url != null) "link" else "screenshot"}")
         main.post { light(svc, round) }
+    }
+
+    /**
+     * The page address. Samsung Internet (and Chrome, sometimes) shows only the domain in its bar, behind an invisible
+     * left-to-right mark; the full address appears while the bar is being edited. So: click the bar, read it, and back
+     * out (the phone is face-down on the notch, so the flicker of the keyboard isn't seen). Domain only if that fails.
+     */
+    private fun pageUrl(svc: Tap, id: String): String? {
+        fun bar() = svc.rootInActiveWindow?.findAccessibilityNodeInfosByViewId(id)?.firstOrNull()
+        fun clean(t: CharSequence?) = t?.filter { Character.getType(it) != Character.FORMAT.toInt() }?.trim()?.toString()
+            ?.takeIf { it.isNotEmpty() && ' ' !in it }
+        val shown = clean(bar()?.text) ?: return null
+        var full = shown.takeIf { "://" in it }
+        if (full == null && bar()?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) {
+            repeat(15) { if (full == null) { Thread.sleep(40); full = clean(bar()?.text)?.takeIf { "://" in it } } }
+            // Back hides the keyboard, then leaves editing; stop as soon as the bar lets go, so no page is lost.
+            repeat(3) { if (bar()?.isFocused == true) { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); Thread.sleep(250) } }
+        }
+        return full ?: "https://$shown"
     }
 
     /**
