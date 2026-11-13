@@ -92,6 +92,7 @@ object Tapper {
             }
         }
         if (what == null) { finish(app, round); return@thread ack(round, "nothing-to-send") }
+        android.util.Log.i("CopyCatTap", "grab $round: lighting up, sending ${if (url != null) "link" else "screenshot"}")
         main.post { light(svc, round) }
     }
 
@@ -163,6 +164,7 @@ object Tapper {
 
     /** From the Mac: key-seen / key-ok / key-fail for [round]. */
     fun mac(ctx: Context, t: String, round: Int) = main.post {
+        android.util.Log.i("CopyCatTap", "grab $round: $t")
         if (id != round) return@post
         val v = view ?: return@post
         when (t) {
@@ -195,6 +197,7 @@ object Tapper {
     }
 
     private fun ack(round: Int, why: String) {
+        android.util.Log.i("CopyCatTap", "grab $round declined: $why")
         Link.send(JSONObject().put("t", "grab-ack").put("id", round).put("ok", false).put("why", why))
     }
 

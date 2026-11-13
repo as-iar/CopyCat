@@ -31,18 +31,19 @@ final class Notch {
     }
 
     /// E: what this phone's screen gives pressed on the notch, the median white − black of its last 12 passed taps.
-    /// 300 until it has 3 (an Android phone on an M4 Air reads 200–460).
+    /// 200 until it has 3 (TapDrop measured 200–460 for Android phones on an M4 Air; the S24 at normal brightness gives ~95).
     private var contacts: [Double] {
         get { UserDefaults.standard.array(forKey: "contacts") as? [Double] ?? [] }
         set { UserDefaults.standard.set(Array(newValue.suffix(12)), forKey: "contacts") }
     }
     private var contact: Double {
         let c = contacts.sorted()
-        return c.count < 3 ? 300 : min(1500, max(180, c[c.count / 2]))
+        return c.count < 3 ? 200 : min(1500, max(120, c[c.count / 2]))
     }
 
     // The sensor only runs while the phone is linked.
     private func start() {
+        tapLog("watching the notch (sensor \(als.available ? "ok" : "missing"))")
         guard als.available, timer == nil else { return }
         als.fast(true)
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
@@ -57,7 +58,11 @@ final class Notch {
 
     private func tick() {
         guard let lux = als.read() else { return }
-        let t = ProcessInfo.processInfo.systemUptime
+        feed(lux, at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// One sensor reading (separate from `tick` so recorded traces can be replayed through it).
+    func feed(_ lux: Double, at t: Double) {
         samples.append((t, lux))
         samples.removeAll { $0.t < t - 3 }
         if let r = round { step(r, t, lux) } else { watch(t, lux) }
@@ -71,16 +76,20 @@ final class Notch {
         let dark = b < 6
         // DIP (lit room): something covered the notch. RISE (any room): a lit screen arrived on it.
         let dip = !dark && lux <= max(2, 0.3 * b) && peak >= 0.75 * b && peak - lux >= 3
-        let rise = lux >= max(b + 8, 3 * b) && lux - low >= 8
+        // 1.6× is from one room (45 lux → 90 with a white page on the S24); a lamp flicking on can also
+        // trigger it, which only costs the phone one proximity check.
+        let rise = lux >= max(b + 15, 1.6 * b) && lux - low >= 15
         if t >= quietUntil, dip || rise {
             let r = Round(id: nextId, start: t, before: samples.filter { $0.t >= t - 0.3 }.map(\.lux).max() ?? lux, dark: dark)
             nextId += 1
             round = r
-            NSLog("CopyCat tap: %@ %.0f → %.0f lux (room %.0f), grab %d", dip ? "dip" : "rise", dip ? peak : low, lux, b, r.id)
+            tapLog(String(format: "%@ %.0f → %.0f lux (room %.0f), grab %d", dip ? "dip" : "rise", dip ? peak : low, lux, b, r.id))
             send(["t": "grab", "id": r.id, "dark": dark])
             return
         }
-        room = b + (1 - exp(-0.1 / 4)) * (lux - b) // ~4 s follow
+        // Follow the room in ~4 s, but only ~30 s while something sits on the notch, so lifting a phone off it
+        // doesn't look like a light arriving.
+        room = b + (1 - exp(-0.1 / (abs(lux - b) <= 0.5 * b ? 4 : 30))) * (lux - b)
     }
 
     private func step(_ r: Round, _ t: Double, _ lux: Double) {
@@ -109,7 +118,7 @@ final class Notch {
             let fall = samples.filter { $0.t > r.off }.map(\.lux).min() ?? lux
             let b = room ?? 0
             if r.peak - fall >= 0.45 * e, r.dark || fall <= max(0.75 * b, 12) {
-                NSLog("CopyCat tap %d: ok, white %.0f black %.0f (E %.0f)", r.id, r.peak, fall, e)
+                tapLog(String(format: "%d: ok, white %.0f black %.0f (E %.0f)", r.id, r.peak, fall, e))
                 contacts = contacts + [r.peak - fall]
                 send(["t": "key-ok", "id": r.id])
                 log("Tap: sending…")
@@ -122,7 +131,7 @@ final class Notch {
     }
 
     private func fail(_ r: Round, _ t: Double, _ why: String) {
-        NSLog("CopyCat tap %d: %@", r.id, why)
+        tapLog("\(r.id): \(why)")
         send(["t": "key-fail", "id": r.id, "why": why])
         log("Tap: nothing sent, \(why)")
         round = nil
@@ -138,12 +147,20 @@ final class Notch {
         case "key-off" where r.stage == .seen: r.stage = .black; r.off = t
         case "grab-ack":
             // Declined before lighting up: screen off, locked, not near the notch. Normal for false triggers; say nothing.
-            NSLog("CopyCat tap %d: phone declined (%@)", r.id, m["why"] as? String ?? "?")
+            tapLog("\(r.id): phone declined (\(m["why"] as? String ?? "?"))")
             round = nil
             quietUntil = t + 1.5
         default: break
         }
     }
+}
+
+/// Tap diagnostics in ~/Library/Logs/CopyCat.log (NSLog text is redacted in the unified log).
+func tapLog(_ s: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/CopyCat.log")
+    let line = Data("\(Date()) \(s)\n".utf8)
+    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line); try? h.close() }
+    else { try? line.write(to: url) }
 }
 
 /// The notch's ambient light sensor, via the private IOHIDEventSystemClient calls (as TapDrop's NotchSensor does).
