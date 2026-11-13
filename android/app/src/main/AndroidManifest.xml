@@ -15,6 +15,8 @@
     <!-- Tap to send: switches its accessibility service on only for a tap. Granted over adb by "Pair over USB". -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Tap to send finds the PDF/document open on screen. Granted over adb by "Pair over USB". -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <!-- Lets mirrored notifications show the app's name instead of its package id. -->
     <queries>

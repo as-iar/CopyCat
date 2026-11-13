@@ -76,8 +76,11 @@ object Tapper {
         // What's on screen is read before anything lights up, so the Mac never gets a white frame.
         val pkg = svc.rootInActiveWindow?.packageName?.toString()
         val url = pkg?.let { bars[it] }?.let { pageUrl(svc, "$pkg:id/$it") }
+        val doc = if (url == null) pkg?.let { Docs.onScreen(svc, it) } else null
         what = if (url != null) {
             { Link.send(JSONObject().put("t", "link").put("v", url)) }
+        } else if (doc != null) {
+            { svc.contentResolver.openInputStream(doc.first)?.let { Link.sendFile(doc.second, it) } }
         } else {
             val png = shot(svc) // null on screens that block screenshots (banking apps, for example)
             if (png == null) null else {
@@ -227,4 +230,71 @@ object Tapper {
         val rest = others(ctx).joinToString(":")
         if (now != rest) runCatching { Settings.Secure.putString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, rest) }
     }
+}
+
+/**
+ * A document open in a viewer, found by the name it shows near the top ("L26" in Samsung Notes' PDF reader for
+ * Download/L26.pdf), via the media index. Needs "All files access" (Pair over USB grants it); without it nothing is
+ * found and the tap sends a screenshot. Cut down from TapDrop's FileFinder.
+ */
+object Docs {
+    // Viewers whose title is the file name without its extension. Elsewhere only a full "name.pdf" on screen counts.
+    private val viewers = setOf(
+        "com.samsung.android.app.notes", "com.sec.android.app.myfiles", "com.google.android.apps.docs",
+        "com.google.android.apps.pdfviewer", "com.google.android.apps.nbu.files", "com.google.android.documentsui",
+        "com.adobe.reader", "com.microsoft.office.officehubrow", "com.microsoft.office.word", "com.microsoft.office.excel",
+        "com.microsoft.office.powerpoint", "cn.wps.moffice_eng", "com.flyersoft.moonreader", "com.paperknife.app",
+    )
+    private val docExt = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md",
+        "csv", "epub", "zip", "rar", "7z")
+    private val uiWords = setOf("navigate up", "more options", "back", "share", "search", "edit", "done", "close", "menu",
+        "pdf reader", "add to note", "note assist", "print", "download", "save", "delete", "details", "open with")
+    private val fileName = Regex("^[^/\\\\\n]{1,200}\\.([A-Za-z0-9]{1,8})$")
+
+    fun onScreen(svc: Tap, pkg: String): Pair<android.net.Uri, String>? {
+        val root = svc.rootInActiveWindow ?: return null
+        val top = svc.resources.displayMetrics.heightPixels * 0.22
+        val texts = mutableListOf<String>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 25 || texts.size > 40) return
+            val r = android.graphics.Rect().also(n::getBoundsInScreen)
+            if (r.top < top) listOfNotNull(n.text, n.contentDescription).forEach { texts += it.toString().trim() }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        val titled = pkg in viewers
+        return texts.distinct()
+            .filter { t -> t.length in 2..160 && t.count(Char::isLetterOrDigit) >= 2 && t.lowercase() !in uiWords && "://" !in t }
+            .firstNotNullOfOrNull { t ->
+                val m = fileName.matchEntire(t)
+                when {
+                    m != null && m.groupValues[1].lowercase() in docExt -> find(svc, t, exact = true)
+                    titled -> find(svc, t, exact = false)
+                    else -> null
+                }
+            }
+    }
+
+    /** Newest file named exactly [name], or (exact = false) [name] plus a document extension. */
+    private fun find(ctx: android.content.Context, name: String, exact: Boolean): Pair<android.net.Uri, String>? = runCatching {
+        val esc = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        val args = android.os.Bundle().apply {
+            putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
+                if (exact) "_display_name = ?" else "_display_name LIKE ? ESCAPE '\\'")
+            putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(if (exact) name else "$esc.%"))
+            putStringArray(android.content.ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf("date_modified"))
+            putInt(android.content.ContentResolver.QUERY_ARG_SORT_DIRECTION, android.content.ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
+            putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, 20)
+        }
+        val files = android.provider.MediaStore.Files.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL)
+        ctx.contentResolver.query(files, arrayOf("_id", "_display_name"), args, null)?.use { c ->
+            while (c.moveToNext()) {
+                val n = c.getString(1) ?: continue
+                // LIKE ignores case and matches "L26.old.pdf"; insist on exactly the title plus one document extension.
+                if (!exact && !(n.substringBeforeLast('.').equals(name, true) && n.substringAfterLast('.', "").lowercase() in docExt)) continue
+                return@runCatching android.content.ContentUris.withAppendedId(files, c.getLong(0)) to n
+            }
+            null
+        }
+    }.getOrNull()
 }

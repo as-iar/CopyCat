@@ -308,6 +308,7 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
                 // Tap to send: lets the app switch its accessibility service on just for a tap, then off again.
                 _ = run(adb, ["shell", "pm", "grant", pkg, "android.permission.WRITE_SECURE_SETTINGS"])
                 _ = run(adb, ["shell", "appops", "set", pkg, "ACCESS_RESTRICTED_SETTINGS", "allow"])
+                _ = run(adb, ["shell", "appops", "set", pkg, "MANAGE_EXTERNAL_STORAGE", "allow"]) // tap finds the open PDF
                 _ = run(adb, ["shell", "dumpsys", "deviceidle", "whitelist", "+\(pkg)"]) // keep Samsung from killing it
                 _ = run(adb, ["shell", "am", "force-stop", pkg]) // restart so it picks up the new key
                 // Notification access. Done over adb because Android blocks that toggle for sideloaded apps.
