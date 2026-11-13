@@ -8,10 +8,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -50,7 +46,7 @@ class Tap : AccessibilityService() {
 
 /**
  * Phone side of the light key (the Mac's Notch.swift has the other half):
- * grab → (screen on, unlocked, something on the proximity sensor) → switch [Tap] on → screenshot + page address →
+ * grab → (screen on, unlocked) → switch [Tap] on → screenshot + page address →
  * white overlay, key-on → key-seen → black, key-off → key-ok → buzz, send. Anything else: nothing is sent.
  */
 object Tapper {
@@ -96,27 +92,16 @@ object Tapper {
         main.post { light(svc, round) }
     }
 
-    /** Before any light: a phone on the notch is on, unlocked, and has the Mac over its proximity sensor. */
+    /**
+     * Before any light: the phone is on and unlocked. No proximity check: the S24's sensor only sits under the top
+     * centre and read "far" on every real tap, and the light key already proves which part of a screen is on the notch.
+     * a hand over the notch while you're using the phone flashes it white for ~1 s; add a motion check if
+     * that happens often.
+     */
     private fun gate(ctx: Context): String? {
         if (!ctx.getSystemService(PowerManager::class.java).isInteractive) return "screen-off"
         if (ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return "locked"
-        return if (near(ctx) == false) "far" else null
-    }
-
-    /** One proximity reading (on-change sensors report the current state on registering). Null: no sensor/answer. */
-    private fun near(ctx: Context): Boolean? {
-        val sm = ctx.getSystemService(SensorManager::class.java)
-        val s = sm.getDefaultSensor(Sensor.TYPE_PROXIMITY) ?: return null
-        var near: Boolean? = null
-        val got = CountDownLatch(1)
-        val l = object : SensorEventListener {
-            override fun onSensorChanged(e: SensorEvent) { near = e.values[0] < s.maximumRange; got.countDown() }
-            override fun onAccuracyChanged(s: Sensor?, a: Int) {}
-        }
-        sm.registerListener(l, s, SensorManager.SENSOR_DELAY_FASTEST)
-        got.await(300, TimeUnit.MILLISECONDS)
-        sm.unregisterListener(l)
-        return near
+        return null
     }
 
     private fun shot(svc: Tap): ByteArray? {
@@ -158,7 +143,7 @@ object Tapper {
         white = true
         // key-on once the white frame is actually on the display.
         v.viewTreeObserver.registerFrameCommitCallback { if (id == round) Link.send(JSONObject().put("t", "key-on").put("id", round)) }
-        main.postDelayed({ if (id == round && white) finish(svc, round) }, 1500) // the Mac never saw it
+        main.postDelayed({ if (id == round && white) finish(svc, round) }, 1200) // the Mac never saw it
 
     }
 
