@@ -160,8 +160,8 @@ object Tapper {
                 main.postDelayed({ if (id == round) finish(ctx, round) }, 1600)
             }
             "key-ok" -> {
-                ctx.getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
                 val send = what
+                runCatching { ctx.getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)) }
                 finish(ctx, round)
                 send?.let { thread { it() } }
             }
