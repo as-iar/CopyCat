@@ -354,9 +354,15 @@ object Photos {
         return Bitmap.createBitmap(screen, (screen.width - cw) / 2, (screen.height - ch) / 2, cw, ch)
     }
 
-    /** dHash: 9×8 grey, one bit per left/right brightness step. Shrunk via 64×64 so the big screenshot isn't aliased. */
+    /**
+     * dHash: 9×8 grey, one bit per left/right brightness step. Shrunk by halving (each step averages 2×2 pixels), since
+     * one big bilinear step skips most pixels and garbles text (a menu photo scored 17 against itself that way).
+     */
     private fun hash(b: Bitmap): Long {
-        val small = Bitmap.createScaledBitmap(Bitmap.createScaledBitmap(b, 64, 64, true), 9, 8, true)
+        var small = b
+        while (small.width > 18 || small.height > 16)
+            small = Bitmap.createScaledBitmap(small, maxOf(9, small.width / 2), maxOf(8, small.height / 2), true)
+        small = Bitmap.createScaledBitmap(small, 9, 8, true)
         var h = 0L
         for (y in 0 until 8) for (x in 0 until 8) {
             fun grey(px: Int) = Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114
