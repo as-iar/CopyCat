@@ -83,16 +83,18 @@ object Tapper {
             { svc.contentResolver.openInputStream(doc.first)?.let { Link.sendFile(doc.second, it) } }
         } else {
             val bmp = shot(svc) // null on screens that block screenshots (banking apps, for example)
-            val photo = if (bmp != null && pkg in Photos.viewers) Photos.onScreen(svc, bmp) else null
-            when {
-                photo != null -> ({ svc.contentResolver.openInputStream(photo.first)?.let { Link.sendFile(photo.second, it) }; Unit })
-                bmp == null -> null
-                else -> {
+            // The photo match (~2 s) runs during the light key; the send waits for it.
+            val photo = if (bmp != null && pkg in Photos.viewers) java.util.concurrent.FutureTask { Photos.onScreen(svc, bmp) }
+                .also { thread { it.run() } } else null
+            if (bmp == null) null else ({
+                val p = photo?.get()
+                if (p != null) svc.contentResolver.openInputStream(p.first)?.let { Link.sendFile(p.second, it) }
+                else {
                     val png = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
                     val name = "Screenshot " + SimpleDateFormat("yyyy-MM-dd 'at' HH.mm.ss", Locale.US).format(Date()) + ".png"
-                    ({ Link.sendFile(name, ByteArrayInputStream(png), tap = true) })
+                    Link.sendFile(name, ByteArrayInputStream(png), tap = true)
                 }
-            }
+            })
         }
         if (what == null) { finish(app, round); return@thread ack(round, "nothing-to-send") }
         android.util.Log.i("CopyCatTap", "grab $round: lighting up, sending ${url?.let { "link" } ?: doc?.second ?: "screenshot or photo"}")
@@ -314,6 +316,7 @@ object Photos {
     val viewers = setOf("com.sec.android.gallery3d", "com.google.android.apps.photos", "com.google.android.apps.nbu.files",
         "com.sec.android.app.myfiles", "org.fossify.gallery")
     private const val MAX_BITS = 10 // of 64; logged per tap so it can be tuned
+    private val shifts = listOf(0f, -0.02f, -0.04f) // of screen height; measured by eye on one S24 screenshot
 
     fun onScreen(ctx: Context, screen: Bitmap): Pair<android.net.Uri, String>? = runCatching {
         val cr = ctx.contentResolver
@@ -329,7 +332,9 @@ object Photos {
             while (c.moveToNext() && (best?.first ?: 64) > 3) {
                 val uri = android.content.ContentUris.withAppendedId(images, c.getLong(0))
                 val th = runCatching { cr.loadThumbnail(uri, android.util.Size(128, 128), null) }.getOrNull() ?: continue
-                val d = java.lang.Long.bitCount(hash(th) xor hash(fitted(screen, th.width, th.height)))
+                val h = hash(th)
+                // Gallery lifts the photo a little while its toolbars show, so try it centred and raised.
+                val d = shifts.minOf { dy -> java.lang.Long.bitCount(h xor hash(fitted(screen, th.width, th.height, dy))) }
                 if (d < (best?.first ?: 64)) best = Triple(d, uri, c.getString(1) ?: "photo.jpg")
             }
         }
@@ -338,11 +343,12 @@ object Photos {
     }.getOrNull()
 
     /** The part of [screen] a w×h photo fills when fitted, centred, to the whole screen (how galleries open it). */
-    private fun fitted(screen: Bitmap, w: Int, h: Int): Bitmap {
+    private fun fitted(screen: Bitmap, w: Int, h: Int, dy: Float): Bitmap {
         val k = minOf(screen.width / w.toFloat(), screen.height / h.toFloat())
         val cw = (w * k).toInt().coerceIn(1, screen.width)
         val ch = (h * k).toInt().coerceIn(1, screen.height)
-        return Bitmap.createBitmap(screen, (screen.width - cw) / 2, (screen.height - ch) / 2, cw, ch)
+        val top = ((screen.height - ch) / 2 + dy * screen.height).toInt().coerceIn(0, screen.height - ch)
+        return Bitmap.createBitmap(screen, (screen.width - cw) / 2, top, cw, ch)
     }
 
     /** dHash: 9×8 grey, one bit per left/right brightness step. Shrunk via 64×64 so the big screenshot isn't aliased. */
