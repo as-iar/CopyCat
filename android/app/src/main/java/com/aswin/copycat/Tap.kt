@@ -307,67 +307,140 @@ object Docs {
 }
 
 /**
- * The photo open in a gallery: the screenshot, cropped to where each recent photo would sit fitted to the screen,
- * compared by difference hash (64 bits) against that photo's thumbnail. Cut way down from TapDrop's MediaMatcher.
- * only the 60 newest photos and only unzoomed views; older or zoomed ones send a screenshot as before.
- * Add TapDrop's date-on-screen hint if older photos matter.
+ * The photo open in a gallery, from the whole library. Every photo is kept in an index on disk as a 16×16 colour grid
+ * (from its thumbnail); the screenshot, cropped to where a photo of each shape would sit fitted to the screen, is
+ * shrunk the same way and the best correlation wins. Built once in the background (~7000 photos: about a minute),
+ * then only new photos. unzoomed views only; a zoomed photo sends a screenshot.
  */
 object Photos {
     val viewers = setOf("com.sec.android.gallery3d", "com.google.android.apps.photos", "com.google.android.apps.nbu.files",
         "com.sec.android.app.myfiles", "org.fossify.gallery")
-    // Of 64. Measured on one Gallery screen against the 40 newest photos: right photo 3-4, nearest wrong one 9.
-    private const val MAX_BITS = 6
+    // Correlation (1 = identical). Logged on every tap so both can be tuned.
+    private const val MIN_R = 0.96 // 20 photos: right one 0.977-0.999, best wrong one 0.959
+    private const val MARGIN = 0.03 // the runner-up must be this much lower, unless it's a copy of the same picture
+    private const val N = 16
 
-    fun onScreen(ctx: Context, screen: Bitmap): Pair<android.net.Uri, String>? = runCatching {
-        val cr = ctx.contentResolver
-        val images = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL)
-        val args = android.os.Bundle().apply {
-            putStringArray(android.content.ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf("date_modified"))
-            putInt(android.content.ContentResolver.QUERY_ARG_SORT_DIRECTION, android.content.ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
-            putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, 60)
+    class Entry(val modified: Long, val w: Int, val h: Int, val grid: FloatArray, val name: String)
+    private var index: HashMap<Long, Entry>? = null
+    private val images = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL)
+
+    /** Brings the index up to date: adds photos it hasn't seen (or that changed), drops deleted ones, saves. */
+    @Synchronized fun update(ctx: Context): HashMap<Long, Entry> {
+        val file = java.io.File(ctx.filesDir, "photos7.idx")
+        val idx = index ?: HashMap<Long, Entry>().also { m ->
+            (1..6).map { "photos${if (it == 1) "" else it}.idx" }.forEach { java.io.File(ctx.filesDir, it).delete() } // older formats
+            runCatching { java.io.DataInputStream(file.inputStream().buffered()).use { d ->
+                repeat(d.readInt()) {
+                    val id = d.readLong(); val mod = d.readLong(); val w = d.readInt(); val h = d.readInt()
+                    m[id] = Entry(mod, w, h, FloatArray(3 * N * N) { (d.readByte().toInt() and 0xff).toFloat() }, d.readUTF())
+                }
+            } }
         }
-        var best: Triple<Int, android.net.Uri, String>? = null
-        val t0 = System.currentTimeMillis()
-        cr.query(images, arrayOf("_id", "_display_name", "orientation", "width", "height"), args, null)?.use { c ->
-            while (c.moveToNext() && (best?.first ?: 64) > 3) {
-                val uri = android.content.ContentUris.withAppendedId(images, c.getLong(0))
-                val raw = runCatching { cr.loadThumbnail(uri, android.util.Size(128, 128), null) }.getOrNull() ?: continue
-                // Camera photos are stored sideways with an orientation tag; this phone's thumbnails come back sideways
-                // too, so turn any thumbnail still shaped like the stored (unturned) image.
-                val deg = c.getInt(2)
-                val th = if (deg % 180 == 90 && c.getInt(3) != c.getInt(4) && (raw.width > raw.height) == (c.getInt(3) > c.getInt(4)))
-                    Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, android.graphics.Matrix().apply { postRotate(deg.toFloat()) }, true)
-                else raw
-                val d = java.lang.Long.bitCount(hash(th) xor hash(fitted(screen, th.width, th.height)))
-                if (d < (best?.first ?: 64)) best = Triple(d, uri, c.getString(1) ?: "photo.jpg")
+        index = idx
+        val cr = ctx.contentResolver
+        val seen = HashSet<Long>()
+        var added = 0
+        cr.query(images, arrayOf("_id", "date_modified", "_display_name"), null, null, "date_modified DESC")?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                seen += id
+                if (idx[id]?.modified == c.getLong(1)) continue
+                val uri = android.content.ContentUris.withAppendedId(images, id)
+                // The provider's thumbnails come back upright (orientation tag applied) with the photo's own shape.
+                // 128 gets Samsung's blurry 96 px thumbnail; some photos (WhatsApp's) only have that one, so decode those.
+                val th = runCatching { cr.loadThumbnail(uri, android.util.Size(256, 256), null) }.getOrNull()
+                    ?.takeIf { maxOf(it.width, it.height) >= 200 }
+                    ?: runCatching { android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(cr, uri)) { d, info, _ ->
+                        d.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 256))
+                        d.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    } }.getOrNull() ?: continue
+                idx[id] = Entry(c.getLong(1), th.width, th.height, grid(th), c.getString(2) ?: "photo.jpg")
+                if (++added % 500 == 0) save(file, idx)
             }
         }
-        android.util.Log.i("CopyCatTap", "photo: best ${best?.third} at ${best?.first} bits (need <= $MAX_BITS), ${System.currentTimeMillis() - t0} ms")
-        best?.takeIf { it.first <= MAX_BITS }?.let { it.second to it.third }
-    }.getOrNull()
-
-    /** The part of [screen] a w×h photo fills when fitted, centred, to the whole screen (how galleries open it). */
-    private fun fitted(screen: Bitmap, w: Int, h: Int): Bitmap {
-        val k = minOf(screen.width / w.toFloat(), screen.height / h.toFloat())
-        val cw = (w * k).toInt().coerceIn(1, screen.width)
-        val ch = (h * k).toInt().coerceIn(1, screen.height)
-        return Bitmap.createBitmap(screen, (screen.width - cw) / 2, (screen.height - ch) / 2, cw, ch)
+        val gone = idx.keys.retainAll(seen)
+        if (added > 0 || gone) save(file, idx)
+        if (added > 0) android.util.Log.i("CopyCatTap", "photo index: +$added, ${idx.size} photos")
+        return idx
     }
+
+    private fun save(file: java.io.File, idx: Map<Long, Entry>) {
+        val tmp = java.io.File(file.path + ".tmp")
+        java.io.DataOutputStream(tmp.outputStream().buffered()).use { d ->
+            d.writeInt(idx.size)
+            idx.forEach { (id, e) ->
+                d.writeLong(id); d.writeLong(e.modified); d.writeInt(e.w); d.writeInt(e.h)
+                e.grid.forEach { d.writeByte(it.toInt().coerceIn(0, 255)) }
+                d.writeUTF(e.name)
+            }
+        }
+        tmp.renameTo(file)
+    }
+
+    fun onScreen(ctx: Context, shot: Bitmap): Pair<android.net.Uri, String>? = runCatching {
+        val t0 = System.currentTimeMillis()
+        val idx = update(ctx)
+        // Shortlist on a small copy of the screen (hundreds of crop sizes, each cheap), then rescore the top 20 on a
+        // sharper one: text-heavy photos (a menu) score 0.96 at 135 px wide and 0.98 at 540.
+        fun scorer(src: Bitmap): (Entry) -> Double {
+            val crops = HashMap<Pair<Int, Int>, FloatArray>() // one screen grid per crop size, not per photo
+            return { e ->
+                val k = minOf(src.width / e.w.toFloat(), src.height / e.h.toFloat())
+                val size = (e.w * k).toInt().coerceIn(1, src.width) to (e.h * k).toInt().coerceIn(1, src.height)
+                corr(crops.getOrPut(size) { grid(Bitmap.createBitmap(src, (src.width - size.first) / 2, (src.height - size.second) / 2, size.first, size.second)) }, e.grid)
+            }
+        }
+        val rough = scorer(halve(shot, 150, 350))
+        val sharp = scorer(halve(shot, 600, 1300))
+        val ranked = idx.entries.map { it to rough(it.value) }.sortedByDescending { it.second }.take(20)
+            .map { (en, _) -> Triple(sharp(en.value), en.key, en.value) }.sortedByDescending { it.first }.take(2)
+        val (best, next) = ranked.getOrNull(0) to ranked.getOrNull(1)
+        android.util.Log.i("CopyCatTap", "photo: best ${best?.third?.name} at %.3f, next ${next?.third?.name} at %.3f (need >= $MIN_R, margin $MARGIN), ${idx.size} photos, ${System.currentTimeMillis() - t0} ms"
+            .format(best?.first ?: 0.0, next?.first ?: 0.0))
+        val copy = best != null && next != null && corr(best.third.grid, next.third.grid) >= 0.98
+        best?.takeIf { it.first >= MIN_R && (next == null || copy || it.first - next.first >= MARGIN) }
+            ?.let { android.content.ContentUris.withAppendedId(images, it.second) to it.third.name }
+    }.onFailure { android.util.Log.w("CopyCatTap", "photo match failed", it) }.getOrNull()
 
     /**
-     * dHash: 9×8 grey, one bit per left/right brightness step. Shrunk by halving (each step averages 2×2 pixels), since
-     * one big bilinear step skips most pixels and garbles text (a menu photo scored 17 against itself that way).
+     * N×N cells of red, green and blue (colour tells two pages of text apart), each the exact average of its box of
+     * pixels: Android's own scaling skips pixels and garbles text.
      */
-    private fun hash(b: Bitmap): Long {
-        var small = b
-        while (small.width > 18 || small.height > 16)
-            small = Bitmap.createScaledBitmap(small, maxOf(9, small.width / 2), maxOf(8, small.height / 2), true)
-        small = Bitmap.createScaledBitmap(small, 9, 8, true)
-        var h = 0L
-        for (y in 0 until 8) for (x in 0 until 8) {
-            fun grey(px: Int) = Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114
-            h = h shl 1 or (if (grey(small.getPixel(x, y)) > grey(small.getPixel(x + 1, y))) 1L else 0L)
+    private fun grid(b: Bitmap): FloatArray {
+        val w = b.width; val h = b.height
+        val px = IntArray(w * h).also { b.getPixels(it, 0, w, 0, 0, w, h) }
+        val sum = FloatArray(3 * N * N); val n = IntArray(N * N)
+        for (y in 0 until h) {
+            val row = y * N / h * N
+            for (x in 0 until w) {
+                val p = px[y * w + x]
+                val c = row + x * N / w
+                sum[c] += Color.red(p).toFloat(); sum[N * N + c] += Color.green(p).toFloat(); sum[2 * N * N + c] += Color.blue(p).toFloat(); n[c]++
+            }
         }
-        return h
+        return FloatArray(3 * N * N) { sum[it] / maxOf(1, n[it % (N * N)]) }
     }
+
+    /** Pearson correlation: ignores overall brightness and contrast; flat areas count for little. */
+    private fun corr(a: FloatArray, b: FloatArray): Double {
+        val ma = a.average(); val mb = b.average()
+        var ab = 0.0; var aa = 0.0; var bb = 0.0
+        for (i in a.indices) { val x = a[i] - ma; val y = b[i] - mb; ab += x * y; aa += x * x; bb += y * y }
+        return if (aa == 0.0 || bb == 0.0) 0.0 else ab / kotlin.math.sqrt(aa * bb)
+    }
+
+    /** Halves (exact 2×2 averages when sizes are even, as screens are) until within w×h. */
+    private fun halve(b: Bitmap, w: Int, h: Int): Bitmap {
+        var s = if (b.config == Bitmap.Config.HARDWARE) b.copy(Bitmap.Config.ARGB_8888, false) else b
+        while (s.width > w || s.height > h) s = Bitmap.createScaledBitmap(s, maxOf(N, s.width / 2), maxOf(N, s.height / 2), true)
+        return s
+    }
+
+    /** Test hook (adb, see PhotoTest): matches a saved screenshot as if it had just been taken. */
+    fun test(ctx: Context, path: String) = thread { onScreen(ctx, android.graphics.BitmapFactory.decodeFile(path)) }
+}
+
+/** adb-only (DUMP): `am broadcast -n com.aswin.copycat/.PhotoTest --es f /sdcard/x.png`; result in logcat CopyCatTap. */
+class PhotoTest : android.content.BroadcastReceiver() {
+    override fun onReceive(ctx: Context, i: Intent) { i.getStringExtra("f")?.let { Photos.test(ctx, it) } }
 }

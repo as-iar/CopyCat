@@ -283,6 +283,7 @@ class SyncService : Service() {
             started = true
             Link.init(this)
             Tapper.off(this) // in case the app died mid-tap with the accessibility service on
+            thread(isDaemon = true, priority = Thread.MIN_PRIORITY) { runCatching { Photos.update(this) } } // tap finds the open photo
             getSystemService(ClipboardManager::class.java).addPrimaryClipChangedListener {} // makes the denial log line happen
             thread(isDaemon = true) { connectLoop() }
             discover()
