@@ -315,8 +315,8 @@ object Docs {
 object Photos {
     val viewers = setOf("com.sec.android.gallery3d", "com.google.android.apps.photos", "com.google.android.apps.nbu.files",
         "com.sec.android.app.myfiles", "org.fossify.gallery")
-    private const val MAX_BITS = 10 // of 64; logged per tap so it can be tuned
-    private val shifts = listOf(0f, -0.02f, -0.04f) // of screen height; measured by eye on one S24 screenshot
+    // Of 64. Measured on one Gallery screen against the 40 newest photos: right photo 3-4, nearest wrong one 9.
+    private const val MAX_BITS = 6
 
     fun onScreen(ctx: Context, screen: Bitmap): Pair<android.net.Uri, String>? = runCatching {
         val cr = ctx.contentResolver
@@ -328,27 +328,30 @@ object Photos {
         }
         var best: Triple<Int, android.net.Uri, String>? = null
         val t0 = System.currentTimeMillis()
-        cr.query(images, arrayOf("_id", "_display_name"), args, null)?.use { c ->
+        cr.query(images, arrayOf("_id", "_display_name", "orientation", "width", "height"), args, null)?.use { c ->
             while (c.moveToNext() && (best?.first ?: 64) > 3) {
                 val uri = android.content.ContentUris.withAppendedId(images, c.getLong(0))
-                val th = runCatching { cr.loadThumbnail(uri, android.util.Size(128, 128), null) }.getOrNull() ?: continue
-                val h = hash(th)
-                // Gallery lifts the photo a little while its toolbars show, so try it centred and raised.
-                val d = shifts.minOf { dy -> java.lang.Long.bitCount(h xor hash(fitted(screen, th.width, th.height, dy))) }
+                val raw = runCatching { cr.loadThumbnail(uri, android.util.Size(128, 128), null) }.getOrNull() ?: continue
+                // Camera photos are stored sideways with an orientation tag; this phone's thumbnails come back sideways
+                // too, so turn any thumbnail still shaped like the stored (unturned) image.
+                val deg = c.getInt(2)
+                val th = if (deg % 180 == 90 && c.getInt(3) != c.getInt(4) && (raw.width > raw.height) == (c.getInt(3) > c.getInt(4)))
+                    Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, android.graphics.Matrix().apply { postRotate(deg.toFloat()) }, true)
+                else raw
+                val d = java.lang.Long.bitCount(hash(th) xor hash(fitted(screen, th.width, th.height)))
                 if (d < (best?.first ?: 64)) best = Triple(d, uri, c.getString(1) ?: "photo.jpg")
             }
         }
-        android.util.Log.i("CopyCatTap", "photo: best ${best?.third} at ${best?.first} bits, ${System.currentTimeMillis() - t0} ms")
+        android.util.Log.i("CopyCatTap", "photo: best ${best?.third} at ${best?.first} bits (need <= $MAX_BITS), ${System.currentTimeMillis() - t0} ms")
         best?.takeIf { it.first <= MAX_BITS }?.let { it.second to it.third }
     }.getOrNull()
 
     /** The part of [screen] a w×h photo fills when fitted, centred, to the whole screen (how galleries open it). */
-    private fun fitted(screen: Bitmap, w: Int, h: Int, dy: Float): Bitmap {
+    private fun fitted(screen: Bitmap, w: Int, h: Int): Bitmap {
         val k = minOf(screen.width / w.toFloat(), screen.height / h.toFloat())
         val cw = (w * k).toInt().coerceIn(1, screen.width)
         val ch = (h * k).toInt().coerceIn(1, screen.height)
-        val top = ((screen.height - ch) / 2 + dy * screen.height).toInt().coerceIn(0, screen.height - ch)
-        return Bitmap.createBitmap(screen, (screen.width - cw) / 2, top, cw, ch)
+        return Bitmap.createBitmap(screen, (screen.width - cw) / 2, (screen.height - ch) / 2, cw, ch)
     }
 
     /** dHash: 9×8 grey, one bit per left/right brightness step. Shrunk via 64×64 so the big screenshot isn't aliased. */
