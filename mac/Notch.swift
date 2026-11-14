@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import IOKit
 
 /// Tap to send, Mac side (the light key from TapDrop's PROTOCOL.md, trimmed). The notch's ambient light sensor watches
 /// for something arriving on it; the phone then proves it's a phone screen pressed on the notch by going white, then
@@ -16,18 +17,34 @@ final class Notch {
     private var round: Round?
     private var nextId = 1
     private var quietUntil = 0.0
+    // While the Mac's screen is off, and for 3 s after it comes on or the phone links, the room is just followed:
+    // the notch goes dark/bright as the lid shuts or opens, and that must not look like a tap (the phone flashed white).
+    private var settleUntil = 0.0
+    private let holdDip = 0.5 // a dip waits this long so a closing lid can report itself; raise if lid-closes still flash
 
     private final class Round {
         enum Stage { case grab, white, seen, black }
-        let id: Int, start: Double, before: Double, dark: Bool
+        let id: Int, before: Double, dark: Bool
+        var start: Double
+        var held: Bool // a dip, not yet sent to the phone (see holdDip)
         var stage = Stage.grab
         var on = 0.0, off = 0.0, seenAt: Double?, peak = 0.0, last = 0.0
-        init(id: Int, start: Double, before: Double, dark: Bool) { self.id = id; self.start = start; self.before = before; self.dark = dark }
+        init(id: Int, start: Double, before: Double, dark: Bool, held: Bool) {
+            self.id = id; self.start = start; self.before = before; self.dark = dark; self.held = held
+        }
     }
 
     init(send: @escaping ([String: Any]) -> Void, log: @escaping (String) -> Void) {
         self.send = send
         self.log = log
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.settleUntil = .infinity
+            self?.abort()
+        }
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.settleUntil = ProcessInfo.processInfo.systemUptime + 3
+        }
     }
 
     /// E: what this phone's screen gives pressed on the notch, the median white − black of its last 12 passed taps.
@@ -44,6 +61,8 @@ final class Notch {
     // The sensor only runs while the phone is linked.
     private func start() {
         tapLog("watching the notch (sensor \(als.available ? "ok" : "missing"))")
+        settleUntil = max(settleUntil, ProcessInfo.processInfo.systemUptime + 3)
+        samples = []
         guard als.available, timer == nil else { return }
         als.fast(true)
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
@@ -53,7 +72,20 @@ final class Notch {
         timer?.invalidate()
         timer = nil
         als.fast(false)
+        abort()
+    }
+
+    /// Ends a round the phone already lit up for, so it goes dark now instead of after its own timeout.
+    private func abort() {
+        if let r = round, !r.held { send(["t": "key-fail", "id": r.id, "why": "mac asleep"]) }
         round = nil
+    }
+
+    private static func lidClosed() -> Bool {
+        let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        defer { IOObjectRelease(s) }
+        return IORegistryEntryCreateCFProperty(s, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Bool ?? false
     }
 
     private func tick() {
@@ -70,6 +102,7 @@ final class Notch {
 
     /// Triggers only start a round; nothing is sent unless the phone's light passes.
     private func watch(_ t: Double, _ lux: Double) {
+        if t < settleUntil { room = lux; return }
         let b = room ?? lux
         let recent = samples.filter { $0.t >= t - 1.2 }.map(\.lux)
         let peak = recent.max() ?? lux, low = recent.min() ?? lux
@@ -80,11 +113,11 @@ final class Notch {
         // trigger it, which only costs the phone one proximity check.
         let rise = lux >= max(b + 15, 1.6 * b) && lux - low >= 15
         if t >= quietUntil, dip || rise {
-            let r = Round(id: nextId, start: t, before: samples.filter { $0.t >= t - 0.3 }.map(\.lux).max() ?? lux, dark: dark)
+            let r = Round(id: nextId, start: t, before: samples.filter { $0.t >= t - 0.3 }.map(\.lux).max() ?? lux, dark: dark, held: dip)
             nextId += 1
             round = r
             tapLog(String(format: "%@ %.0f → %.0f lux (room %.0f), grab %d", dip ? "dip" : "rise", dip ? peak : low, lux, b, r.id))
-            send(["t": "grab", "id": r.id, "dark": dark])
+            if !dip { send(["t": "grab", "id": r.id, "dark": dark]) }
             return
         }
         // Follow the room in ~4 s, but only ~30 s while something sits on the notch, so lifting a phone off it
@@ -95,6 +128,18 @@ final class Notch {
     private func step(_ r: Round, _ t: Double, _ lux: Double) {
         let e = contact
         switch r.stage {
+        case .grab where r.held:
+            guard t - r.start >= holdDip else { return }
+            let lid = Notch.lidClosed()
+            if lid || t < settleUntil || lux > 0.5 * (room ?? lux) {
+                tapLog("\(r.id): dropped (\(lid ? "lid closed" : t < settleUntil ? "screen off" : "light came back"))")
+                round = nil
+                quietUntil = t + 1.5
+            } else {
+                r.held = false
+                r.start = t
+                send(["t": "grab", "id": r.id, "dark": r.dark])
+            }
         case .grab:
             if t - r.start > 3 { fail(r, t, "no light from the phone") }
         case .white:

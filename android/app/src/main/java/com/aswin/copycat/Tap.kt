@@ -82,14 +82,20 @@ object Tapper {
         } else if (doc != null) {
             { svc.contentResolver.openInputStream(doc.first)?.let { Link.sendFile(doc.second, it) } }
         } else {
-            val png = shot(svc) // null on screens that block screenshots (banking apps, for example)
-            if (png == null) null else {
-                val name = "Screenshot " + SimpleDateFormat("yyyy-MM-dd 'at' HH.mm.ss", Locale.US).format(Date()) + ".png"
-                ({ Link.sendFile(name, ByteArrayInputStream(png), tap = true) })
+            val bmp = shot(svc) // null on screens that block screenshots (banking apps, for example)
+            val photo = if (bmp != null && pkg in Photos.viewers) Photos.onScreen(svc, bmp) else null
+            when {
+                photo != null -> ({ svc.contentResolver.openInputStream(photo.first)?.let { Link.sendFile(photo.second, it) }; Unit })
+                bmp == null -> null
+                else -> {
+                    val png = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+                    val name = "Screenshot " + SimpleDateFormat("yyyy-MM-dd 'at' HH.mm.ss", Locale.US).format(Date()) + ".png"
+                    ({ Link.sendFile(name, ByteArrayInputStream(png), tap = true) })
+                }
             }
         }
         if (what == null) { finish(app, round); return@thread ack(round, "nothing-to-send") }
-        android.util.Log.i("CopyCatTap", "grab $round: lighting up, sending ${url?.let { "link" } ?: doc?.second ?: "screenshot"}")
+        android.util.Log.i("CopyCatTap", "grab $round: lighting up, sending ${url?.let { "link" } ?: doc?.second ?: "screenshot or photo"}")
         main.post { light(svc, round) }
     }
 
@@ -124,16 +130,15 @@ object Tapper {
         return null
     }
 
-    private fun shot(svc: Tap): ByteArray? {
-        var png: ByteArray? = null
+    private fun shot(svc: Tap): Bitmap? {
+        var png: Bitmap? = null
         val done = CountDownLatch(1)
         svc.takeScreenshot(android.view.Display.DEFAULT_DISPLAY, Executors.newSingleThreadExecutor(), object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
                 runCatching {
                     val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)!!
-                    val bmp = hw.copy(Bitmap.Config.ARGB_8888, false)
+                    png = hw.copy(Bitmap.Config.ARGB_8888, false)
                     r.hardwareBuffer.close()
-                    png = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
                 }
                 done.countDown()
             }
@@ -297,4 +302,57 @@ object Docs {
             null
         }
     }.getOrNull()
+}
+
+/**
+ * The photo open in a gallery: the screenshot, cropped to where each recent photo would sit fitted to the screen,
+ * compared by difference hash (64 bits) against that photo's thumbnail. Cut way down from TapDrop's MediaMatcher.
+ * only the 60 newest photos and only unzoomed views; older or zoomed ones send a screenshot as before.
+ * Add TapDrop's date-on-screen hint if older photos matter.
+ */
+object Photos {
+    val viewers = setOf("com.sec.android.gallery3d", "com.google.android.apps.photos", "com.google.android.apps.nbu.files",
+        "com.sec.android.app.myfiles", "org.fossify.gallery")
+    private const val MAX_BITS = 10 // of 64; logged per tap so it can be tuned
+
+    fun onScreen(ctx: Context, screen: Bitmap): Pair<android.net.Uri, String>? = runCatching {
+        val cr = ctx.contentResolver
+        val images = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL)
+        val args = android.os.Bundle().apply {
+            putStringArray(android.content.ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf("date_modified"))
+            putInt(android.content.ContentResolver.QUERY_ARG_SORT_DIRECTION, android.content.ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
+            putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, 60)
+        }
+        var best: Triple<Int, android.net.Uri, String>? = null
+        val t0 = System.currentTimeMillis()
+        cr.query(images, arrayOf("_id", "_display_name"), args, null)?.use { c ->
+            while (c.moveToNext() && (best?.first ?: 64) > 3) {
+                val uri = android.content.ContentUris.withAppendedId(images, c.getLong(0))
+                val th = runCatching { cr.loadThumbnail(uri, android.util.Size(128, 128), null) }.getOrNull() ?: continue
+                val d = java.lang.Long.bitCount(hash(th) xor hash(fitted(screen, th.width, th.height)))
+                if (d < (best?.first ?: 64)) best = Triple(d, uri, c.getString(1) ?: "photo.jpg")
+            }
+        }
+        android.util.Log.i("CopyCatTap", "photo: best ${best?.third} at ${best?.first} bits, ${System.currentTimeMillis() - t0} ms")
+        best?.takeIf { it.first <= MAX_BITS }?.let { it.second to it.third }
+    }.getOrNull()
+
+    /** The part of [screen] a w×h photo fills when fitted, centred, to the whole screen (how galleries open it). */
+    private fun fitted(screen: Bitmap, w: Int, h: Int): Bitmap {
+        val k = minOf(screen.width / w.toFloat(), screen.height / h.toFloat())
+        val cw = (w * k).toInt().coerceIn(1, screen.width)
+        val ch = (h * k).toInt().coerceIn(1, screen.height)
+        return Bitmap.createBitmap(screen, (screen.width - cw) / 2, (screen.height - ch) / 2, cw, ch)
+    }
+
+    /** dHash: 9×8 grey, one bit per left/right brightness step. Shrunk via 64×64 so the big screenshot isn't aliased. */
+    private fun hash(b: Bitmap): Long {
+        val small = Bitmap.createScaledBitmap(Bitmap.createScaledBitmap(b, 64, 64, true), 9, 8, true)
+        var h = 0L
+        for (y in 0 until 8) for (x in 0 until 8) {
+            fun grey(px: Int) = Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114
+            h = h shl 1 or (if (grey(small.getPixel(x, y)) > grey(small.getPixel(x + 1, y))) 1L else 0L)
+        }
+        return h
+    }
 }
