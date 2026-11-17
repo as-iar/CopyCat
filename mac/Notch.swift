@@ -107,11 +107,11 @@ final class Notch {
         let recent = samples.filter { $0.t >= t - 1.2 }.map(\.lux)
         let peak = recent.max() ?? lux, low = recent.min() ?? lux
         let dark = b < 6
-        // DIP (lit room): something covered the notch. RISE (any room): a lit screen arrived on it.
+        // DIP (lit room): something covered the notch. RISE (dark room only, where nothing can dip): a lit screen
+        // arrived on it. In a lit room a real tap always dips first; rises there were the Mac's own screen or the
+        // room changing, and each one flashed the phone white (log, 14–17 Nov: 1 real tap vs 17 flashes).
         let dip = !dark && lux <= max(2, 0.3 * b) && peak >= 0.75 * b && peak - lux >= 3
-        // 1.6× is from one room (45 lux → 90 with a white page on the S24); a lamp flicking on can also
-        // trigger it, which only costs the phone one proximity check.
-        let rise = lux >= max(b + 15, 1.6 * b) && lux - low >= 15
+        let rise = dark && lux >= max(b + 15, 1.6 * b) && lux - low >= 15
         if t >= quietUntil, dip || rise {
             let r = Round(id: nextId, start: t, before: samples.filter { $0.t >= t - 0.3 }.map(\.lux).max() ?? lux, dark: dark, held: dip)
             nextId += 1
