@@ -11,15 +11,18 @@ let pkg = "com.aswin.copycat"
 /// Listens on the LAN (advertised over Bonjour), relays the clipboard, mirrors the phone's notifications,
 /// and tracks its battery.
 final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    static let shared = Link()
     @Published var battery: Int?
     @Published var charging = false
-    @Published var connected = false
+    @Published var connected = false { didSet { if connected, !oldValue { DispatchQueue.main.async { self.sendNext() } } } }
     @Published var last: (text: String, fromPhone: Bool, at: Date)?
     @Published var pairMsg = ""
     @Published var macRinging = false // Find Device: this Mac is ringing
     @Published var phoneRinging = false
     @Published var tapMsg = "" // last tap-to-send verdict, for the panel
     @Published var sending: String? // Mac → phone file in flight
+
+    private var outbox: [URL] = [] // files waiting their turn, or for the phone to come back
 
     private let files = Files()
     private lazy var notch = Notch(send: { [weak self] in self?.send($0) }, log: { [weak self] in self?.tapMsg = $0 })
@@ -179,6 +182,7 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         DispatchQueue.main.async { [self] in
             if k.hasPrefix("file:") {
                 NSWorkspace.shared.open(URL(fileURLWithPath: String(k.dropFirst(5))))
+            } else if k == "outbox" { // nothing to open or tell the phone
             } else if k == "ring" {
                 if action != UNNotificationDefaultActionIdentifier { ringHere(false) }
             } else if action == UNNotificationDismissActionIdentifier {
@@ -221,16 +225,16 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         send(["t": "dial", "n": n])
     }
 
-    private func send(_ m: [String: Any], then: (() -> Void)? = nil) {
-        guard let conn else { return }
+    private func send(_ m: [String: Any], then: ((Bool) -> Void)? = nil) {
+        guard let conn else { then?(false); return }
         sentTs = max((Date().timeIntervalSince1970 * 1000).rounded(.down), sentTs + 1)
         var m = m
         m["d"] = "m"
         m["ts"] = sentTs
         guard let json = try? JSONSerialization.data(withJSONObject: m),
-              let sealed = try? AES.GCM.seal(json, using: key).combined else { return }
+              let sealed = try? AES.GCM.seal(json, using: key).combined else { then?(false); return }
         conn.send(content: Data((sealed.base64EncodedString() + "\n").utf8), completion: .contentProcessed { err in
-            if err == nil { DispatchQueue.main.async { then?() } }
+            if let then { DispatchQueue.main.async { then(err == nil) } }
         })
     }
 
@@ -248,19 +252,70 @@ final class Link: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         center.add(UNNotificationRequest(identifier: "file:" + url.path, content: c, trigger: nil))
     }
 
-    /// Mac → phone: 512 KB chunks, each sent once the one before is on the wire, so memory stays flat for big files.
+    /// Mac → phone. Files queue up behind the one in flight, and wait if the phone is away.
     func sendFiles(_ urls: [URL]) {
-        guard let url = urls.first, let h = try? FileHandle(forReadingFrom: url) else { sending = nil; return }
+        outbox += urls
+        sendNext()
+        // A share can be what starts CopyCat, and the phone needs a few seconds to reconnect: only mention real absences.
+        // the queue is in memory, so quitting CopyCat drops it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [self] in
+            if !connected, let f = outbox.first { say("Phone not connected", "\(f.lastPathComponent) will go when it's back on this Wi-Fi") }
+        }
+    }
+
+    /// 512 KB chunks, each sent once the one before is on the wire, so memory stays flat for big files.
+    private func sendNext() {
+        guard sending == nil, connected, let conn, !outbox.isEmpty else { return }
+        let url = outbox.removeFirst()
+        if url.hasDirectoryPath { zip(url); return }
+        let name = url.lastPathComponent
+        guard let h = try? FileHandle(forReadingFrom: url) else { say("Couldn't read file", name); sendNext(); return }
         let id = Int(Date().timeIntervalSince1970 * 1000)
-        sending = url.lastPathComponent
+        sending = name
+        func finish(_ title: String) {
+            try? h.close()
+            sending = nil
+            say(title, name)
+            sendNext()
+        }
         func chunk(_ i: Int) {
-            guard connected, let d = try? h.read(upToCount: 512 << 10) ?? Data() else { try? h.close(); sending = nil; return }
+            // A new connection mid-file means chunks were lost: stop rather than leave a corrupt file on the phone.
+            guard self.conn === conn else { finish("Not sent: connection dropped"); return }
+            let d: Data
+            do { d = try h.read(upToCount: 512 << 10) ?? Data() } catch { finish("Couldn't read file"); return }
             let last = d.count < 512 << 10
-            send(["t": "file", "id": id, "n": url.lastPathComponent, "i": i, "last": last, "b": d.base64EncodedString()]) { [self] in
-                if last { try? h.close(); sendFiles(Array(urls.dropFirst())) } else { chunk(i + 1) }
+            send(["t": "file", "id": id, "n": name, "i": i, "last": last, "b": d.base64EncodedString()]) { ok in
+                if !ok { finish("Not sent: connection dropped") } else if last { finish("Sent to phone") } else { chunk(i + 1) }
             }
         }
         chunk(0)
+    }
+
+    /// Folders (and .app/.pages style packages) go as a zip, which macOS makes for us.
+    private func zip(_ folder: URL) {
+        sending = folder.lastPathComponent
+        DispatchQueue.global().async { [self] in
+            var out: URL?
+            NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: nil) { z in
+                // The zip is deleted when this block ends, so move it somewhere of ours.
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                let to = dir.appendingPathComponent(folder.lastPathComponent + ".zip")
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                if (try? FileManager.default.moveItem(at: z, to: to)) != nil || (try? FileManager.default.copyItem(at: z, to: to)) != nil { out = to }
+            }
+            DispatchQueue.main.async { [self] in
+                sending = nil
+                if let out { outbox.insert(out, at: 0) } else { say("Couldn't zip folder", folder.lastPathComponent) }
+                sendNext()
+            }
+        }
+    }
+
+    private func say(_ title: String, _ body: String) {
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        center.add(UNNotificationRequest(identifier: "outbox", content: c, trigger: nil)) // one banner, updated in place
     }
 
     func pickFiles() {
@@ -469,9 +524,15 @@ struct Panel: View {
     }
 }
 
+/// Files from the share menu (mac/Share) arrive here as an "open these" request.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func application(_ app: NSApplication, open urls: [URL]) { Link.shared.sendFiles(urls.filter(\.isFileURL)) }
+}
+
 @main
 struct CopyCatApp: App {
-    @StateObject var link = Link()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @StateObject var link = Link.shared
 
     var body: some Scene {
         MenuBarExtra {

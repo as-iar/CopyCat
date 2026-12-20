@@ -13,5 +13,14 @@
     <key>ATSApplicationFontsPath</key><string>.</string>
     <key>NSLocalNetworkUsageDescription</key><string>CopyCat talks to your phone over Wi-Fi to sync the clipboard.</string>
     <key>NSBonjourServices</key><array><string>_copycat._tcp</string></array>
+    <!-- The sandboxed share extension may only hand files to an app that claims their type. LSHandlerRank None:
+         never a default opener. -->
+    <key>CFBundleDocumentTypes</key>
+    <array><dict>
+        <key>CFBundleTypeName</key><string>Any file</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>None</string>
+        <key>LSItemContentTypes</key><array><string>public.data</string><string>public.directory</string></array>
+    </dict></array>
 </dict>
 </plist>

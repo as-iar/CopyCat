@@ -36,6 +36,12 @@ Android 13+ only grants log access one run at a time, so after each reboot the n
 "Auto-send off · tap to turn on": tap it, then tap **Allow one-time access**. Until then, the
 notification's "Send clipboard" button, the "Clip to Mac" tile, and Share → Send to Mac all work.
 
+## Mac → phone: share menu
+
+Right-click a file → Share → **CopyCat** (`mac/Share`, a share extension inside the app) sends it straight to the phone's
+Downloads, no device picker. Folders go as a zip. Away from the phone's Wi-Fi, files wait until it's back (the queue is
+lost if CopyCat quits). Not in the menu? System Settings → General → Login Items & Extensions → Sharing.
+
 ## Notifications, calls, Find Device
 
 - **Notifications**: the phone's notifications show on the Mac with their buttons and reply box; closing one on
