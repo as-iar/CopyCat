@@ -43,12 +43,12 @@ lost if CopyCat quits). Not in the menu? System Settings → General → Login I
 
 ## Notifications, calls, Find Device
 
-- **Notifications**: the phone's notifications show on the Mac with their buttons and reply box; closing one on
+- Notifications: the phone's notifications show on the Mac with their buttons and reply box; closing one on
   either side closes it on the other. Channels set to Silent on the phone aren't mirrored. Pair over USB grants
   notification access (Android hides that toggle for sideloaded apps).
-- **Calls**: an incoming call arrives as the dialer's notification, so Answer / Decline / Hang up are its buttons.
+- Calls: an incoming call arrives as the dialer's notification, so Answer / Decline / Hang up are its buttons.
   Set CopyCat to "Alerts" in macOS Settings → Notifications so call banners stay until you click. Dial from the
   Mac's "Call from phone" box (needs CALL_PHONE, granted by Pair over USB). Emergency numbers open the phone's
   dialer instead of calling, Android's own rule for third-party apps.
-- **Find Device**: "Ring phone" on the Mac plays the alarm sound at full volume (through silent mode) until Stop on
+- Find Device: "Ring phone" on the Mac plays the alarm sound at full volume (through silent mode) until Stop on
   either side; the old alarm volume comes back after. "Ring Mac" on the phone does the reverse.
