@@ -1,7 +1,7 @@
 # CopyCat
 
 Clipboard sync (plain + HTML), notification mirroring, calls, Find Device and phone battery between a Mac and an
-Android phone on the same Wi-Fi.
+Android phone on the same Wi-Fi. The phone app needs Android 14 or later.
 
 ```
  Mac (menu bar app)                          Phone (foreground service)
@@ -20,8 +20,7 @@ as passwords (macOS `ConcealedType`, Android `EXTRA_IS_SENSITIVE`) are not sent.
 
 ```sh
 mac/build.sh install                       # → /Applications/CopyCat.app; click Allow on the local-network prompt
-cd android && JAVA_HOME=~/.gradle/jdks/eclipse_adoptium-17-aarch64-os_x.2/jdk-17.0.19+10/Contents/Home \
-  ./gradlew installRelease                 # phone plugged in with USB debugging on (R8-shrunk, ~1.5 MB)
+cd android && ./gradlew installRelease     # JDK 17; phone plugged in with USB debugging on (~1.5 MB)
 ```
 
 Then open CopyCat on the phone once, and click **Pair over USB** in the Mac menu bar.
