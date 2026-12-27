@@ -37,8 +37,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Writer
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
+import java.nio.channels.SocketChannel
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -67,6 +72,31 @@ class Crypto(hex: String) {
         val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, b, 0, 12)) }
         return String(c.doFinal(b, 12, b.size - 12))
     }
+}
+
+/** Tries every host at once; the first to accept a connection on [port] wins. */
+fun firstOpen(hosts: List<InetAddress>, port: Int, ms: Long = 2000): String? = Selector.open().use { sel ->
+    val chans = mutableListOf<SocketChannel>()
+    try {
+        for (h in hosts) runCatching { // one unreachable host mustn't end the search
+            val c = SocketChannel.open().also { chans += it }
+            c.configureBlocking(false)
+            if (c.connect(InetSocketAddress(h, port))) return h.hostAddress
+            c.register(sel, SelectionKey.OP_CONNECT, h)
+        }
+        val end = System.nanoTime() + ms * 1_000_000
+        while (sel.keys().isNotEmpty()) {
+            val left = (end - System.nanoTime()) / 1_000_000
+            if (left <= 0) break
+            sel.select(left)
+            for (k in sel.selectedKeys()) {
+                if (runCatching { (k.channel() as SocketChannel).finishConnect() }.getOrDefault(false)) return (k.attachment() as InetAddress).hostAddress
+                k.cancel() // refused or unreachable
+            }
+            sel.selectedKeys().clear()
+        }
+        null
+    } finally { chans.forEach { runCatching { it.close() } } }
 }
 
 data class Clip(val text: String, val fromMac: Boolean, val time: Long = System.currentTimeMillis())
@@ -294,7 +324,8 @@ class SyncService : Service() {
     private fun connectLoop() {
         val sp = Link.prefs(this)
         while (true) {
-            val host = sp.getString("host", null)
+            // Not saved: the usual Wi-Fi address stays put for when the hotspot goes off.
+            val host = (if (Link.crypto != null) runCatching { hotspotMac() }.getOrNull() else null) ?: sp.getString("host", null)
             if (host != null && Link.crypto != null) runCatching {
                 Socket().use { s ->
                     s.connect(InetSocketAddress(host, PORT), 5000)
@@ -307,6 +338,16 @@ class SyncService : Service() {
             Link.attach(null)
             Thread.sleep(5000)
         }
+    }
+
+    /** The Mac's address when it's on this phone's own hotspot, where Android's Bonjour search doesn't look. */
+    private fun hotspotMac(): String? {
+        // Hotspot interface names on the S24 Ultra (swlan0, or ap_br_swlan0 when bridged); other phones may differ.
+        val me = NetworkInterface.getNetworkInterfaces().asSequence()
+            .filter { it.isUp && (it.name.startsWith("swlan") || it.name.startsWith("ap_br_")) }
+            .flatMap { it.inetAddresses.asSequence() }.firstOrNull { it is Inet4Address }?.address ?: return null
+        // ponytail: assumes a /24 (what Android hands out) and rescans every few seconds while the Mac is away; back off if it costs battery.
+        return firstOpen((1..254).filter { it != me[3].toInt() and 255 }.map { InetAddress.getByAddress(byteArrayOf(me[0], me[1], me[2], it.toByte())) }, PORT)
     }
 
     /** Bonjour finds the Mac when its IP changes; the last address is kept so a restart doesn't need it. */

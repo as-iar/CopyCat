@@ -16,6 +16,8 @@ Every line on the wire is `base64(AES-256-GCM(json))`. The key is made on the Ma
 phone over USB once ("Pair over USB"), so nothing on the Wi-Fi can read or inject clips. Clips marked
 as passwords (macOS `ConcealedType`, Android `EXTRA_IS_SENSITIVE`) are not sent.
 
+On the phone's own hotspot Bonjour doesn't reach the Mac, so the phone tries port 47820 on each hotspot address instead.
+
 ## Build
 
 ```sh
