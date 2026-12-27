@@ -12,6 +12,7 @@
     <key>LSUIElement</key><true/>
     <key>ATSApplicationFontsPath</key><string>.</string>
     <key>NSLocalNetworkUsageDescription</key><string>CopyCat talks to your phone over Wi-Fi to sync the clipboard.</string>
+    <key>NSAppleEventsUsageDescription</key><string>CopyCat reads which files are selected in Finder when you click its toolbar icon.</string>
     <key>NSBonjourServices</key><array><string>_copycat._tcp</string></array>
     <!-- The sandboxed share extension may only hand files to an app that claims their type. LSHandlerRank None:
          never a default opener. -->

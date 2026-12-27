@@ -43,6 +43,9 @@ Right-click a file → Share → **CopyCat** (`mac/Share`, a share extension ins
 Downloads, no device picker. Folders go as a zip. Away from the phone's Wi-Fi, files wait until it's back (the queue is
 lost if CopyCat quits). Not in the menu? System Settings → General → Login Items & Extensions → Sharing.
 
+Finder toolbar: hold ⌘ and drag CopyCat from Applications into the toolbar. Click it to send the selected files (nothing
+selected: it asks), or drop files on it. The first click asks to let CopyCat control Finder; that's how it reads the selection.
+
 ## Notifications, calls, Find Device
 
 - Notifications: the phone's notifications show on the Mac with their buttons and reply box; closing one on

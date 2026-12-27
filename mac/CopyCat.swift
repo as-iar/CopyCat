@@ -524,9 +524,30 @@ struct Panel: View {
     }
 }
 
+/// Empty if nothing is selected, or if the user said no to CopyCat controlling Finder.
+func finderSelection() -> [URL] {
+    var err: NSDictionary?
+    let r = NSAppleScript(source: "tell application \"Finder\" to return selection as alias list")?.executeAndReturnError(&err)
+    if let err { NSLog("CopyCat Finder selection: \(err)") }
+    guard let r, r.numberOfItems > 0 else { return [] }
+    return (1...r.numberOfItems).compactMap { r.atIndex($0)?.fileURLValue }
+}
+
 /// Files from the share menu (mac/Share) arrive here as an "open these" request.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ app: NSApplication, open urls: [URL]) { Link.shared.sendFiles(urls.filter(\.isFileURL)) }
+
+    /// CopyCat's icon in the Finder toolbar: a click "opens" the running app, so send what's selected in Finder, or ask if nothing is.
+    /// Opening CopyCat from anywhere else does nothing, as before.
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if NSWorkspace.shared.menuBarOwningApplication?.bundleIdentifier == "com.apple.finder" {
+            DispatchQueue.main.async {
+                let files = finderSelection().filter { $0.standardizedFileURL != Bundle.main.bundleURL.standardizedFileURL }
+                files.isEmpty ? Link.shared.pickFiles() : Link.shared.sendFiles(files)
+            }
+        }
+        return false
+    }
 }
 
 @main
