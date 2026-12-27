@@ -3,6 +3,8 @@
 Clipboard sync (plain + HTML), notification mirroring, calls, Find Device and phone battery between a Mac and an
 Android phone on the same Wi-Fi. The phone app needs Android 14 or later.
 
+<img src="screenshots/mac.png" alt="CopyCat menu on the Mac" height="480"> <img src="screenshots/phone.png" alt="CopyCat on the phone" height="480">
+
 ```
  Mac (menu bar app)                          Phone (foreground service)
  NWListener :47820, Bonjour _copycat._tcp  ◄── TCP, found via NSD (last IP cached)
