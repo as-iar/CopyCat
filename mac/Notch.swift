@@ -131,8 +131,10 @@ final class Notch {
         case .grab where r.held:
             guard t - r.start >= holdDip else { return }
             let lid = Notch.lidClosed()
-            if lid || t < settleUntil || lux > 0.5 * (room ?? lux) {
-                tapLog("\(r.id): dropped (\(lid ? "lid closed" : t < settleUntil ? "screen off" : "light came back"))")
+            // Light coming back isn't a reason to drop: a phone showing a white page lights the notch itself (S24: ~95 lux).
+            // A hand that passed gets this far too; the phone declines it, dark, by its tilt.
+            if lid || t < settleUntil {
+                tapLog("\(r.id): dropped (\(lid ? "lid closed" : "screen off"))")
                 round = nil
                 quietUntil = t + 1.5
             } else {

@@ -33,6 +33,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 /**
  * Tap to send's accessibility service: it takes the screenshot, reads the page address, and draws the white/black
@@ -94,7 +95,8 @@ object Tapper {
         } else {
             val bmp = shot(svc) // null on screens that block screenshots (banking apps, for example)
             // The photo match (~2 s) runs during the light key; the send waits for it.
-            val photo = if (bmp != null && pkg in Photos.viewers) java.util.concurrent.FutureTask { Photos.onScreen(svc, bmp) }
+            val bars = if (pkg in Photos.viewers) Photos.betweenBars(svc) else null
+            val photo = if (bmp != null && pkg in Photos.viewers) java.util.concurrent.FutureTask { Photos.onScreen(svc, bmp, bars) }
                 .also { thread { it.run() } } else null
             if (bmp == null) null else ({
                 val p = photo?.get()
@@ -351,13 +353,13 @@ object Photos {
 
     class Entry(val modified: Long, val w: Int, val h: Int, val grid: FloatArray, val name: String)
     private var index: HashMap<Long, Entry>? = null
-    private val images = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL)
+    private val images get() = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL)
 
     /** Brings the index up to date: adds photos it hasn't seen (or that changed), drops deleted ones, saves. */
     @Synchronized fun update(ctx: Context): HashMap<Long, Entry> {
-        val file = java.io.File(ctx.filesDir, "photos7.idx")
+        val file = java.io.File(ctx.filesDir, "photos8.idx")
         val idx = index ?: HashMap<Long, Entry>().also { m ->
-            (1..6).map { "photos${if (it == 1) "" else it}.idx" }.forEach { java.io.File(ctx.filesDir, it).delete() } // older formats
+            (1..7).map { "photos${if (it == 1) "" else it}.idx" }.forEach { java.io.File(ctx.filesDir, it).delete() } // older formats
             runCatching { java.io.DataInputStream(file.inputStream().buffered()).use { d ->
                 repeat(d.readInt()) {
                     val id = d.readLong(); val mod = d.readLong(); val w = d.readInt(); val h = d.readInt()
@@ -406,17 +408,35 @@ object Photos {
         tmp.renameTo(file)
     }
 
-    fun onScreen(ctx: Context, shot: Bitmap): Pair<android.net.Uri, String>? = runCatching {
+    /**
+     * While Samsung Gallery shows its buttons, a photo taller than the gap between them is fitted into that gap, not the
+     * screen. Its top and bottom in pixels; null with the buttons hidden, or in another app.
+     */
+    fun betweenBars(svc: Tap): IntRange? {
+        val root = svc.rootInActiveWindow ?: return null
+        fun box(id: String) = root.findAccessibilityNodeInfosByViewId("com.sec.android.gallery3d:id/$id")
+            ?.firstOrNull { it.isVisibleToUser }?.let { n -> android.graphics.Rect().also(n::getBoundsInScreen) }
+        val top = box("toolbar")?.bottom ?: return null
+        val bottom = box("bottom_control")?.top ?: return null
+        return if (bottom - top > 200) top..bottom else null
+    }
+
+    fun onScreen(ctx: Context, shot: Bitmap, bars: IntRange? = null): Pair<android.net.Uri, String>? = runCatching {
         val t0 = System.currentTimeMillis()
         val idx = update(ctx)
         // Shortlist on a small copy of the screen (hundreds of crop sizes, each cheap), then rescore the top 20 on a
         // sharper one: text-heavy photos (a menu) score 0.96 at 135 px wide and 0.98 at 540.
         fun scorer(src: Bitmap): (Entry) -> Double {
-            val crops = HashMap<Pair<Int, Int>, FloatArray>() // one screen grid per crop size, not per photo
+            val crops = HashMap<android.graphics.Rect, FloatArray>() // one screen grid per crop, not per photo
+            val k = src.height / shot.height.toFloat()
+            val areas = listOfNotNull(0 to src.height, bars?.let { (it.first * k).roundToInt() to (it.last * k).roundToInt() })
             return { e ->
-                val k = minOf(src.width / e.w.toFloat(), src.height / e.h.toFloat())
-                val size = (e.w * k).toInt().coerceIn(1, src.width) to (e.h * k).toInt().coerceIn(1, src.height)
-                corr(crops.getOrPut(size) { grid(Bitmap.createBitmap(src, (src.width - size.first) / 2, (src.height - size.second) / 2, size.first, size.second)) }, e.grid)
+                areas.maxOf { (top, bottom) ->
+                    val f = minOf(src.width / e.w.toFloat(), (bottom - top) / e.h.toFloat())
+                    val w = (e.w * f).toInt().coerceIn(1, src.width); val h = (e.h * f).toInt().coerceIn(1, bottom - top)
+                    val x = (src.width - w) / 2; val y = top + (bottom - top - h) / 2
+                    corr(crops.getOrPut(android.graphics.Rect(x, y, x + w, y + h)) { grid(Bitmap.createBitmap(src, x, y, w, h)) }, e.grid)
+                }
             }
         }
         val rough = scorer(halve(shot, 150, 350))
@@ -431,27 +451,38 @@ object Photos {
             ?.let { android.content.ContentUris.withAppendedId(images, it.second) to it.third.name }
     }.onFailure { android.util.Log.w("CopyCatTap", "photo match failed", it) }.getOrNull()
 
+    private fun grid(b: Bitmap): FloatArray {
+        val px = IntArray(b.width * b.height).also { b.getPixels(it, 0, b.width, 0, 0, b.width, b.height) }
+        return grid(px, b.width, b.height)
+    }
+
     /**
      * N×N cells of red, green and blue (colour tells two pages of text apart), each the exact average of its box of
-     * pixels: Android's own scaling skips pixels and garbles text.
+     * pixels: Android's own scaling skips pixels and garbles text. A pixel on the line between two cells counts for
+     * each by its share: a long screenshot's thumbnail is ~30 px wide, and whole pixels made its cells uneven (0.94).
      */
-    private fun grid(b: Bitmap): FloatArray {
-        val w = b.width; val h = b.height
-        val px = IntArray(w * h).also { b.getPixels(it, 0, w, 0, 0, w, h) }
-        val sum = FloatArray(3 * N * N); val n = IntArray(N * N)
-        for (y in 0 until h) {
-            val row = y * N / h * N
-            for (x in 0 until w) {
-                val p = px[y * w + x]
-                val c = row + x * N / w
-                sum[c] += Color.red(p).toFloat(); sum[N * N + c] += Color.green(p).toFloat(); sum[2 * N * N + c] += Color.blue(p).toFloat(); n[c]++
+    internal fun grid(px: IntArray, w: Int, h: Int): FloatArray {
+        val out = FloatArray(3 * N * N)
+        val cw = w / N.toFloat(); val ch = h / N.toFloat()
+        for (j in 0 until N) for (i in 0 until N) {
+            val x0 = i * cw; val x1 = x0 + cw; val y0 = j * ch; val y1 = y0 + ch
+            var r = 0f; var g = 0f; var b = 0f; var sum = 0f
+            for (y in y0.toInt() until minOf(h, kotlin.math.ceil(y1).toInt())) {
+                val wy = minOf(y1, y + 1f) - maxOf(y0, y.toFloat())
+                for (x in x0.toInt() until minOf(w, kotlin.math.ceil(x1).toInt())) {
+                    val k = wy * (minOf(x1, x + 1f) - maxOf(x0, x.toFloat()))
+                    val p = px[y * w + x]
+                    r += k * (p shr 16 and 255); g += k * (p shr 8 and 255); b += k * (p and 255); sum += k
+                }
             }
+            val c = j * N + i
+            out[c] = r / sum; out[N * N + c] = g / sum; out[2 * N * N + c] = b / sum
         }
-        return FloatArray(3 * N * N) { sum[it] / maxOf(1, n[it % (N * N)]) }
+        return out
     }
 
     /** Pearson correlation: ignores overall brightness and contrast; flat areas count for little. */
-    private fun corr(a: FloatArray, b: FloatArray): Double {
+    internal fun corr(a: FloatArray, b: FloatArray): Double {
         val ma = a.average(); val mb = b.average()
         var ab = 0.0; var aa = 0.0; var bb = 0.0
         for (i in a.indices) { val x = a[i] - ma; val y = b[i] - mb; ab += x * y; aa += x * x; bb += y * y }
@@ -466,11 +497,12 @@ object Photos {
     }
 
     /** Test hook (adb, see PhotoTest): matches a saved screenshot as if it had just been taken. */
-    fun test(ctx: Context, path: String) = thread { onScreen(ctx, android.graphics.BitmapFactory.decodeFile(path)) }
+    fun test(ctx: Context, path: String, bars: IntRange?) = thread { onScreen(ctx, android.graphics.BitmapFactory.decodeFile(path), bars) }
 }
 
 /** adb-only (DUMP): `am broadcast -n com.aswin.copycat/.PhotoTest --es f /sdcard/x.png`; result in logcat CopyCatTap.
+ *  `--ei top 277 --ei bottom 2000` adds the gap between Gallery's buttons.
  *  Without `f` it reports whether a tap would light the screen the way the phone is held now. */
 class PhotoTest : android.content.BroadcastReceiver() {
-    override fun onReceive(ctx: Context, i: Intent) { i.getStringExtra("f")?.let { Photos.test(ctx, it) } ?: Tapper.testGate(ctx) }
+    override fun onReceive(ctx: Context, i: Intent) { i.getStringExtra("f")?.let { Photos.test(ctx, it, if (i.hasExtra("top")) i.getIntExtra("top", 0)..i.getIntExtra("bottom", 0) else null) } ?: Tapper.testGate(ctx) }
 }
