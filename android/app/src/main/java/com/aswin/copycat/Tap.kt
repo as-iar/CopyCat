@@ -8,6 +8,10 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -45,8 +49,14 @@ class Tap : AccessibilityService() {
 }
 
 /**
+ * A Mac's screen leans back, so a phone pressed on its notch leans face-down; a phone you're looking at leans face-up.
+ * [z] is m/s². -1 means the lid must be ~6° past upright. Real taps declined ("facing up" in the Mac's log): raise it.
+ */
+internal fun facesNotch(z: Float) = z < -1f
+
+/**
  * Phone side of the light key (the Mac's Notch.swift has the other half):
- * grab → (screen on, unlocked) → switch [Tap] on → screenshot + page address →
+ * grab → (screen on, unlocked, facing the notch) → switch [Tap] on → screenshot + page address →
  * white overlay, key-on → key-seen → black, key-off → key-ok → buzz, send. Anything else: nothing is sent.
  */
 object Tapper {
@@ -121,16 +131,35 @@ object Tapper {
     }
 
     /**
-     * Before any light: the phone is on and unlocked. No proximity check: the S24's sensor only sits under the top
-     * centre and read "far" on every real tap, and the light key already proves which part of a screen is on the notch.
-     * a hand over the notch while you're using the phone flashes it white for ~1 s; add a motion check if
-     * that happens often.
+     * Before any light: the phone is on, unlocked, and its screen faces away from you. The Mac only knows its notch got
+     * dark, which a passing hand does too. No proximity check: the S24's sensor only sits under the top centre and
+     * read "far" on every real tap.
      */
     private fun gate(ctx: Context): String? {
         if (!ctx.getSystemService(PowerManager::class.java).isInteractive) return "screen-off"
         if (ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return "locked"
-        return null
+        val z = tilt(ctx) ?: return "no-tilt"
+        android.util.Log.i("CopyCatTap", "tilt %.1f".format(Locale.US, z))
+        return if (facesNotch(z)) null else "facing up, tilt %.1f".format(Locale.US, z)
     }
+
+    /** Gravity along the screen's normal: 9.8 lying face up, 0 upright, negative once the screen leans face-down. */
+    private fun tilt(ctx: Context): Float? {
+        val sm = ctx.getSystemService(SensorManager::class.java)
+        val z = java.util.Collections.synchronizedList(mutableListOf<Float>())
+        val done = CountDownLatch(5) // ~0.1 s of readings, so one jolt doesn't decide
+        val l = object : SensorEventListener {
+            override fun onSensorChanged(e: SensorEvent) { z += e.values[2]; done.countDown() }
+            override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+        }
+        sm.registerListener(l, sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER), SensorManager.SENSOR_DELAY_GAME, main)
+        val ok = done.await(1, TimeUnit.SECONDS)
+        sm.unregisterListener(l)
+        return if (ok) synchronized(z) { z.average().toFloat() } else null
+    }
+
+    /** adb-only check of [gate], lights nothing: see PhotoTest. */
+    fun testGate(ctx: Context) = thread { android.util.Log.i("CopyCatTap", "gate: ${gate(ctx.applicationContext) ?: "would light up"}") }
 
     private fun shot(svc: Tap): Bitmap? {
         var png: Bitmap? = null
@@ -440,7 +469,8 @@ object Photos {
     fun test(ctx: Context, path: String) = thread { onScreen(ctx, android.graphics.BitmapFactory.decodeFile(path)) }
 }
 
-/** adb-only (DUMP): `am broadcast -n com.aswin.copycat/.PhotoTest --es f /sdcard/x.png`; result in logcat CopyCatTap. */
+/** adb-only (DUMP): `am broadcast -n com.aswin.copycat/.PhotoTest --es f /sdcard/x.png`; result in logcat CopyCatTap.
+ *  Without `f` it reports whether a tap would light the screen the way the phone is held now. */
 class PhotoTest : android.content.BroadcastReceiver() {
-    override fun onReceive(ctx: Context, i: Intent) { i.getStringExtra("f")?.let { Photos.test(ctx, it) } }
+    override fun onReceive(ctx: Context, i: Intent) { i.getStringExtra("f")?.let { Photos.test(ctx, it) } ?: Tapper.testGate(ctx) }
 }
